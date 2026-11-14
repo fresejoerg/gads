@@ -6,7 +6,7 @@ Checks that every machine-specific path and URL is an override, not a constant:
    GADS_HEADER_IMAGE overridden, every consumer resolves to the override (fresh interpreter
    per case, since several are import-time constants).
 3. Tracing with GADS_OTEL_ENDPOINT empty exports nothing but still yields non-zero ids.
-4. The sandbox factory returns fresh LocalDockerBackend instances that satisfy SandboxBackend,
+4. The sandbox factory returns fresh per-project routers (unbound -> LocalDockerBackend) that satisfy SandboxBackend,
    and rejects an unknown backend name; GADS_DEPLOYMENT is validated.
 
     PYTHONPATH=src uv run python scripts/test_config_seams.py
@@ -127,15 +127,19 @@ check(line and json.loads(line[5:])["procs"] == 1, "exporter attached when endpo
 
 print("4. sandbox factory + deployment flag")
 r = run_py(r"""
-from gads.tools.sandbox import make_sandbox, SandboxBackend, LocalDockerBackend
+import uuid
+from gads.tools.sandbox import make_sandbox, SandboxBackend, LocalDockerBackend, SandboxRouter
 a, b = make_sandbox(), make_sandbox()
-print("OK" if (a is not b and a.client is not b.client and isinstance(a, SandboxBackend)
-               and type(a) is LocalDockerBackend) else "BAD")
+k = str(uuid.uuid4())  # no DB row: unbound, so the env default applies
+ia, ib = a.backend_for(k), b.backend_for(k)
+print("OK" if (a is not b and isinstance(a, SandboxBackend) and type(a) is SandboxRouter
+               and type(ia) is LocalDockerBackend and ia.client is not ib.client) else "BAD")
 """, {})
-check(r.stdout.strip() == "OK", f"fresh LocalDockerBackend per call, satisfies protocol {r.stderr[-300:]}")
+check(r.stdout.strip() == "OK", f"fresh router per call, satisfies protocol, unbound -> LocalDockerBackend {r.stderr[-300:]}")
 r = run_py("from gads.tools.sandbox import make_sandbox; make_sandbox()", {"GADS_SANDBOX_BACKEND": "docker_cloud"})
 check(r.returncode != 0 and "GADS_SANDBOX_BACKEND" in r.stderr, "unknown backend rejected")
-r = run_py("from gads.tools.sandbox import make_sandbox; print(type(make_sandbox()).__name__)",
+r = run_py("import uuid; from gads.tools.sandbox import make_sandbox; "
+           "print(type(make_sandbox().backend_for(str(uuid.uuid4()))).__name__)",
            {"GADS_SANDBOX_BACKEND": "modal"})
 check(r.stdout.strip() == "ModalBackend", f"modal backend resolves (no Modal call at construction) {r.stderr[-300:]}")
 r = run_py("import gads.core.config", {"GADS_DEPLOYMENT": "cloud"})

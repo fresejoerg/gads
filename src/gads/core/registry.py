@@ -5,6 +5,8 @@ from contextvars import ContextVar
 from typing import Dict, List, Any, Optional
 from dotenv import load_dotenv
 
+from gads.core import config
+
 load_dotenv()
 
 LITELLM_URL = os.getenv("LITELLM_BASE_URL", "http://localhost:4000/v1")
@@ -130,6 +132,27 @@ def set_recipe_confidence_threshold(value: float):
 def get_recipe_confidence_threshold() -> float:
     return _setting("recipe_confidence_threshold")
 
+# ——— SANDBOX BACKEND: where a new run's task code executes (UI toggle) ———————————————————
+# Only the choice for NEW launches: a workflow binds its project to the snapshot's value
+# (tools/sandbox.bind_project) and every later call for that project follows the binding.
+# Admin-only (a tester's project runs where the admin's deployment puts it).
+VALID_SANDBOX_BACKENDS = ("local_docker", "modal")
+_SANDBOX_BACKEND = config.sandbox_backend()
+
+
+def set_sandbox_backend(name: str):
+    global _SANDBOX_BACKEND
+    name = str(name).strip().lower()
+    if name not in VALID_SANDBOX_BACKENDS and name != config.sandbox_backend():
+        raise ValueError(f"Unknown sandbox backend '{name}'. Valid: {VALID_SANDBOX_BACKENDS}")
+    _SANDBOX_BACKEND = name
+    print(f"  [Registry] Sandbox backend for new runs set to '{_SANDBOX_BACKEND}'", flush=True)
+
+
+def get_sandbox_backend() -> str:
+    return _setting("sandbox_backend")
+
+
 # Stages that stay on cloud tiers in hybrid mode. Everything not listed here
 # (Coder execution tasks, CompletenessVerifier, any future stage) goes local.
 HYBRID_CLOUD_STAGES = {"SpecDrafter", "Router", "Planner", "PlanCritique", "Synthesizer", "Critique"}
@@ -178,7 +201,7 @@ def get_random_routing() -> bool:
 # snapshot first, so two users' concurrent runs cannot change each other's routing, and a
 # `POST /config` no longer reaches a run that is already going.
 RUN_SETTING_KEYS = ("routing_mode", "pinned_model", "random_routing", "run_mode",
-                    "local_fallback", "recipe_confidence_threshold")
+                    "local_fallback", "recipe_confidence_threshold", "sandbox_backend")
 # Routing modes a non-admin may choose: local_model is the admin's GPU (032 §8).
 TESTER_ROUTING_MODES = ("cloud", "cloud_pinned")
 
@@ -190,7 +213,8 @@ def global_settings() -> Dict[str, Any]:
     return {"routing_mode": _ROUTING_MODE, "pinned_model": _PINNED_MODEL,
             "random_routing": _RANDOM_ROUTING, "run_mode": _RUN_MODE,
             "local_fallback": _LOCAL_FALLBACK,
-            "recipe_confidence_threshold": _RECIPE_CONFIDENCE_THRESHOLD}
+            "recipe_confidence_threshold": _RECIPE_CONFIDENCE_THRESHOLD,
+            "sandbox_backend": _SANDBOX_BACKEND}
 
 
 def _setting(key: str):
@@ -231,6 +255,12 @@ def validate_settings(values: Dict[str, Any], role: str = "admin", require_pin: 
             val = str(val).strip().lower()
             if val not in VALID_LOCAL_FALLBACKS:
                 raise ValueError(f"Unknown local_fallback '{val}'. Valid: {VALID_LOCAL_FALLBACKS}")
+        elif key == "sandbox_backend":
+            val = str(val).strip().lower()
+            if role != "admin":
+                raise ValueError("sandbox_backend is admin-only")
+            if val not in VALID_SANDBOX_BACKENDS and val != config.sandbox_backend():
+                raise ValueError(f"Unknown sandbox backend '{val}'. Valid: {VALID_SANDBOX_BACKENDS}")
         elif key == "recipe_confidence_threshold":
             val = float(val)
             if not (0.0 <= val <= 1.0):

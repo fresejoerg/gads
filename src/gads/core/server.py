@@ -29,7 +29,7 @@ from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
 from gads.core.executor import ExecutionManager
-from gads.tools.sandbox import make_sandbox
+from gads.tools.sandbox import make_sandbox, bind_project, project_backend
 from gads.core import config
 from gads.core import tenancy
 from gads.core.tenancy import Caller, current_user
@@ -41,6 +41,7 @@ from gads.core.registry import (
     get_run_mode, set_run_mode, VALID_RUN_MODES,
     get_recipe_confidence_threshold, set_recipe_confidence_threshold,
     effective_settings, run_settings_scope, validate_settings, RUN_SETTING_KEYS,
+    set_sandbox_backend, get_sandbox_backend, VALID_SANDBOX_BACKENDS,
     get_engine_id,
 )
 from gads.core.knowledge import KnowledgeRegistry
@@ -109,6 +110,13 @@ async def run_agent_workflow_wrapper(project_id: uuid.UUID, objective: str, inst
             with Session(engine) as session:
                 _mark_workflow_failed(session, project_id, f"Could not resolve run credentials: {e}")
             return
+        try:
+            # Bind BEFORE the first sandbox call (stale-session cleanup, grounding health check).
+            await bind_project(project_id, settings.get("sandbox_backend") or config.sandbox_backend())
+        except Exception as e:
+            with Session(engine) as session:
+                _mark_workflow_failed(session, project_id, f"Could not bind the sandbox backend: {e}")
+            return
         with run_settings_scope(settings), credentials_scope(creds):
             await run_agent_workflow(project_id, objective, instruction_id)
     finally:
@@ -170,6 +178,7 @@ class ProjectRead(BaseModel):
     narrative: Optional[str] = None
     takeaways: Optional[List[str]] = None
     last_state_json: Optional[Dict[str, Any]] = None
+    sandbox_backend: Optional[str] = None
     created_at: datetime
     has_dashboard: bool = False
     has_report: bool = False
@@ -205,6 +214,8 @@ class ConfigUpdate(BaseModel):
     local_fallback: Optional[str] = None
     # What the run is for: research (model-first) | production (native-first)
     run_mode: Optional[str] = None
+    # Where NEW runs execute task code: local_docker | modal (None = unchanged)
+    sandbox_backend: Optional[str] = None
     # Router confidence (0.0-1.0) at/above which a matched recipe compiles deterministically;
     # below it, the recipe is advisory context for the Planner instead. Default 0.7.
     recipe_confidence_threshold: Optional[float] = None
@@ -532,7 +543,25 @@ def _config_payload() -> Dict[str, Any]:
         "run_mode": get_run_mode(),
         "valid_run_modes": list(VALID_RUN_MODES),
         "recipe_confidence_threshold": get_recipe_confidence_threshold(),
+        "sandbox_backend": get_sandbox_backend(),
+        "valid_sandbox_backends": list(VALID_SANDBOX_BACKENDS),
+        "modal_available": modal_available()[0],
+        "modal_unavailable_reason": modal_available()[1],
     }
+
+
+def modal_available() -> tuple:
+    """(ok, reason): can a run use the Modal sandbox? Checked without calling Modal."""
+    import importlib.util
+    if importlib.util.find_spec("modal") is None:
+        return False, "the modal package is not installed"
+    if not config.modal_image_id():
+        return False, "GADS_MODAL_IMAGE_ID is not set"
+    if not config.secret_key():
+        return False, "GADS_SECRET_KEY is not set"
+    if not (os.getenv("MODAL_TOKEN_ID") or os.path.exists(os.path.expanduser("~/.modal.toml"))):
+        return False, "no Modal credentials (modal token new)"
+    return True, ""
 
 @app.get("/config")
 async def get_config():
@@ -555,6 +584,10 @@ def update_config(req: ConfigUpdate):
             set_local_fallback(req.local_fallback)
         if req.run_mode is not None:
             set_run_mode(req.run_mode)
+        if req.sandbox_backend is not None:
+            if req.sandbox_backend == "modal" and not modal_available()[0]:
+                raise ValueError(f"Modal sandbox not available: {modal_available()[1]}")
+            set_sandbox_backend(req.sandbox_backend)
         if req.recipe_confidence_threshold is not None:
             set_recipe_confidence_threshold(req.recipe_confidence_threshold)
     except ValueError as e:
@@ -3338,7 +3371,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 "pinned_model": get_pinned_model(),
                 "run_mode": get_run_mode(),
                 # Where task code ran (023: the ledger must tell local and remote runs apart).
-                "sandbox_backend": config.sandbox_backend(),
+                "sandbox_backend": project_backend(str(project_id)),
                 # A fine-tuned checkpoint is a DISTINCT engine, never a
                 # continuation of the baseline (approach_docs/031 §5).
                 "engine_id": engine_id,

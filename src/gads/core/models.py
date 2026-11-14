@@ -37,6 +37,11 @@ class Project(SQLModel, table=True):
     # init_db, and a NULL owner means admin-only.
     owner_id: Optional[uuid.UUID] = Field(default=None, foreign_key="gads_user.id", index=True)
     objective: str
+    # Sandbox backend the project's kernel lives on (local_docker | modal | ...). Bound when a
+    # workflow launches and read by every later sandbox call for the project (follow-ups, cancel,
+    # kernel probes, cleanup), so flipping the UI toggle never moves a project mid-life.
+    # NULL = never bound (pre-toggle rows): the process's env default applies.
+    sandbox_backend: Optional[str] = None
     narrative: Optional[str] = None
     takeaways: Optional[List[str]] = Field(default=None, sa_column=Column(JSON))
     last_state_json: Optional[Dict[str, Any]] = Field(default=None, sa_column=Column(JSON))

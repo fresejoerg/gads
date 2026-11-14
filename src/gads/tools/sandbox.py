@@ -1,6 +1,9 @@
 import ast
 import httpx
 import os
+import re
+import sys
+import time
 from typing import List, Optional, Dict, Any, Protocol, runtime_checkable
 from pydantic import BaseModel
 import uuid
@@ -225,11 +228,148 @@ _BACKENDS = {"local_docker": lambda: LocalDockerBackend, "isolated_http": _isola
              "modal": _modal}
 
 
-def make_sandbox(base_url: Optional[str] = None) -> SandboxBackend:
-    """A FRESH backend instance (each owns its own HTTP client), chosen by GADS_SANDBOX_BACKEND."""
-    name = config.sandbox_backend()
+def _backend_class(name: str):
     try:
-        cls = _BACKENDS[name]()
+        return _BACKENDS[name]()
     except KeyError:
         raise ValueError(f"GADS_SANDBOX_BACKEND={name!r} is not one of {sorted(_BACKENDS)}") from None
-    return cls(base_url=base_url)
+
+
+# ——— per-project binding (UI sandbox toggle) ——————————————————————————————————————————————
+# A project's kernel lives on ONE backend for its whole life: the one its latest workflow launch
+# chose (project.sandbox_backend). Every call that names a project follows that binding, so
+# flipping the toggle only affects new launches. Unbound projects (pre-toggle rows, scratch
+# sessions, test ids with no DB row) use the process's env default, never the toggle.
+_PID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_BINDINGS: Dict[str, str] = {}
+_BINDINGS_LOADED_AT = 0.0
+_BINDINGS_TTL_S = 60.0  # another process (a second backend) may bind; re-read at most this often
+
+
+def _project_key(key: Optional[str]) -> Optional[str]:
+    m = _PID_RE.search(key or "")
+    return m.group(0).lower() if m else None
+
+
+def _load_bindings() -> None:
+    """One query for every bound project (cleanup walks ~600 projects; poll_logs runs each second)."""
+    global _BINDINGS_LOADED_AT
+    _BINDINGS_LOADED_AT = time.monotonic()
+    try:
+        from sqlalchemy import text
+        from sqlmodel import Session
+        from gads.core.database import engine
+        with Session(engine) as s:
+            rows = s.execute(text("SELECT id, sandbox_backend FROM project WHERE sandbox_backend IS NOT NULL")).all()
+        _BINDINGS.update({str(pid).lower(): name for pid, name in rows})
+    except Exception as e:  # noqa: BLE001  (no DB: scripts, tests; env default applies)
+        if not getattr(_load_bindings, "_warned", False):
+            print(f"  [Sandbox] project bindings unavailable ({type(e).__name__}); using env default",
+                  file=sys.stderr, flush=True)
+            _load_bindings._warned = True
+
+
+def project_backend(project_key: Optional[str]) -> str:
+    """The backend a project's calls go to: its binding, else the process's env default."""
+    pid = _project_key(project_key)
+    if pid is None:
+        return config.sandbox_backend()
+    if pid not in _BINDINGS and time.monotonic() - _BINDINGS_LOADED_AT > _BINDINGS_TTL_S:
+        _load_bindings()
+    return _BINDINGS.get(pid) or config.sandbox_backend()
+
+
+async def bind_project(project_id, name: str) -> None:
+    """Bind a project to `name` at workflow launch (before its first sandbox call).
+
+    Moving a project OFF Modal terminates its Modal sandbox, which would otherwise bill for its
+    idle timeout. Moving onto a different backend means a fresh kernel either way.
+    """
+    _backend_class(name)  # validate
+    pid = str(project_id).lower()
+    prev = project_backend(pid)
+    from sqlmodel import Session
+    from gads.core.database import engine
+    from gads.core.models import Project
+    with Session(engine) as s:
+        p = s.get(Project, uuid.UUID(pid))
+        if p is not None and p.sandbox_backend != name:
+            p.sandbox_backend = name
+            s.add(p)
+            s.commit()
+    _BINDINGS[pid] = name
+    if prev != name:
+        print(f"  [Sandbox] project {pid[:8]} bound to '{name}' (was '{prev}'; fresh kernel)", flush=True)
+        if prev == "modal":
+            try:
+                from gads.tools.sandbox_modal import terminate
+                if await terminate(pid):
+                    print(f"  [Sandbox] terminated {pid[:8]}'s Modal sandbox", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"  [Sandbox] could not terminate {pid[:8]}'s Modal sandbox: {e}", flush=True)
+
+
+class SandboxRouter:
+    """What make_sandbox() returns: routes every call to the backend its PROJECT is bound to.
+
+    Holds one lazily built instance per backend name; callers see the SandboxBackend protocol
+    only. A keyless call (health) goes to the current run's backend (its snapshot), else the
+    env default.
+    """
+
+    def __init__(self, base_url: Optional[str] = None):
+        self._base_override = base_url
+        self._impls: Dict[str, Any] = {}
+
+    @property
+    def base_url(self) -> str:
+        """The HTTP sandbox URL this router's local backends use (diagnostics, tests)."""
+        return (self._base_override or config.sandbox_url()).rstrip("/")
+
+    def _impl(self, name: str):
+        if name not in self._impls:
+            cls = _backend_class(name)
+            # base_url overrides are meant for the HTTP sandbox; a Modal sandbox has its own URL.
+            self._impls[name] = cls(base_url=None if name == "modal" else self._base_override)
+        return self._impls[name]
+
+    def backend_for(self, key: Optional[str]):
+        return self._impl(project_backend(key))
+
+    async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default",
+                      workspace_id: Optional[str] = None) -> "ExecutionResult":
+        key = workspace_id or session_id
+        if _project_key(key) is None:
+            key = str(project_id)
+        return await self.backend_for(key).execute(code, project_id, session_id=session_id,
+                                                   workspace_id=workspace_id)
+
+    async def poll_logs(self, session_id: str, offset_out: int = 0,
+                        offset_err: int = 0) -> Optional[Dict[str, Any]]:
+        return await self.backend_for(session_id).poll_logs(session_id, offset_out, offset_err)
+
+    async def reset_session(self, session_id: str) -> None:
+        return await self.backend_for(session_id).reset_session(session_id)
+
+    async def health(self) -> None:
+        name = config.sandbox_backend()
+        try:
+            from gads.core import registry
+            if registry.current_run_settings() is not None:
+                name = registry.get_sandbox_backend()
+        except Exception:  # noqa: BLE001
+            pass
+        return await self._impl(name).health()
+
+    def list_workspace_files(self, project_id: uuid.UUID, subdir_cap: int = 40) -> List[str]:
+        return self.backend_for(str(project_id)).list_workspace_files(project_id, subdir_cap)
+
+    async def close(self) -> None:
+        for impl in self._impls.values():
+            await impl.close()
+
+
+def make_sandbox(base_url: Optional[str] = None) -> SandboxBackend:
+    """A FRESH router (its backends own their own HTTP clients), per-project bound."""
+    _backend_class(config.sandbox_backend())  # an invalid env default fails here, as before
+    return SandboxRouter(base_url=base_url)

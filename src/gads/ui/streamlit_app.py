@@ -447,6 +447,9 @@ def render_orchestrator_panel():
             st.session_state.pinned_model = config.get("pinned_model")
             st.session_state.available_models = config.get("available_models", [])
             st.session_state.random_routing_mode = config.get("random_routing", False)
+            st.session_state.sandbox_backend = config.get("sandbox_backend", "local_docker")
+            st.session_state.modal_available = config.get("modal_available", False)
+            st.session_state.modal_unavailable_reason = config.get("modal_unavailable_reason", "")
             st.session_state.initial_config_synced = True
         else:
             st.session_state.routing_mode = "cloud"
@@ -454,6 +457,9 @@ def render_orchestrator_panel():
             st.session_state.pinned_model = None
             st.session_state.available_models = []
             st.session_state.random_routing_mode = False
+            st.session_state.sandbox_backend = "local_docker"
+            st.session_state.modal_available = False
+            st.session_state.modal_unavailable_reason = "backend unreachable"
         # Snapshot of the backend's current config: POST only when the user
         # actually changes something. (The previous unconditional POST on every
         # rerender silently clobbered config changes made outside this session,
@@ -551,6 +557,28 @@ def render_orchestrator_panel():
                 "answer. Judgment nodes with no native stay model-generated either way."
             )
         )
+        _sb_opts = ["local_docker", "modal"] if st.session_state.get("modal_available") else ["local_docker"]
+        _sb_labels = {"local_docker": "Local (Docker)", "modal": "Modal (cloud, per project)"}
+        _cur_sb = st.session_state.get("sandbox_backend", "local_docker")
+        if _cur_sb not in _sb_opts:
+            _sb_opts = _sb_opts + [_cur_sb]
+        sb_col, sb_note = st.columns([1, 4])
+        st.session_state.sandbox_backend = sb_col.selectbox(
+            "Sandbox",
+            options=_sb_opts,
+            index=_sb_opts.index(_cur_sb),
+            format_func=lambda m: _sb_labels.get(m, m),
+            help=(
+                "Where task code of NEW runs executes. A project stays on the sandbox its run "
+                "started on (follow-ups, cancel, kernel check), whatever this says later.\n\n"
+                "Modal: one sandbox per project, billed per second, stopped after 30 min idle "
+                "(its kernel state is then lost). Task code cannot reach local_model from there."
+            ),
+        )
+        if not st.session_state.get("modal_available"):
+            sb_note.caption(f"Modal unavailable: {st.session_state.get('modal_unavailable_reason') or 'unknown'}")
+        elif st.session_state.sandbox_backend == "modal":
+            sb_note.caption("New runs start a Modal sandbox (~5 s). Billed per second; idle stop after 30 min.")
         st.session_state.disable_recipes = cfg_col4.checkbox(
             "Disable Recipes",
             value=st.session_state.disable_recipes,
@@ -563,6 +591,7 @@ def render_orchestrator_panel():
         st.session_state.get("pinned_model"),
         st.session_state.random_routing_mode,
         st.session_state.run_mode,
+        st.session_state.get("sandbox_backend"),
     )
     if _desired_config != st.session_state.get("last_synced_config"):
         resp = api_post("/config", {
@@ -570,11 +599,13 @@ def render_orchestrator_panel():
             "pinned_model": st.session_state.get("pinned_model"),
             "random_routing": st.session_state.random_routing_mode,
             "run_mode": st.session_state.run_mode,
+            "sandbox_backend": st.session_state.get("sandbox_backend"),
         })
         if resp:
             st.session_state.last_synced_config = _desired_config
             st.toast(f"Routing: {st.session_state.routing_mode} · "
-                     f"Run mode: {st.session_state.run_mode}")
+                     f"Run mode: {st.session_state.run_mode} · "
+                     f"Sandbox: {st.session_state.get('sandbox_backend')}")
         else:
             st.warning("Failed to update backend config — check that the routing mode/pinned model is valid.")
 
@@ -586,6 +617,8 @@ def render_orchestrator_panel():
                 flags.append("FAST MODE")
             if last_state.get("disable_recipes"):
                 flags.append("NO RECIPES")
+            if (proj or {}).get("sandbox_backend") == "modal":
+                flags.append("MODAL SANDBOX")
             if flags:
                 badge_text += f" ({' | '.join(flags)})"
         st.markdown(f"<div class='active-badge'>{badge_text}</div>", unsafe_allow_html=True)
