@@ -104,6 +104,22 @@ def otel_endpoint() -> str:
     return (os.getenv("GADS_OTEL_ENDPOINT") or "").strip()
 
 
+def mlflow_url() -> str:
+    """MLflow server base URL, for READING traces back (the run-trace view). `GADS_MLFLOW_URL`
+    wins; otherwise derived from the OTLP endpoint (`http://host:5000/v1/traces` ->
+    `http://host:5000`). Empty = no MLflow configured, which the trace view reports as such."""
+    explicit = (os.getenv("GADS_MLFLOW_URL") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    ep = otel_endpoint()
+    if not ep:
+        return ""
+    for suffix in ("/v1/traces", "/v1"):
+        if ep.endswith(suffix):
+            return ep[: -len(suffix)].rstrip("/")
+    return ep.rstrip("/")
+
+
 AUTH_MODES = ("single_user", "dev_header")
 # Modes that do NOT verify who is calling. Never acceptable on a hosted deployment; Cloudflare
 # Access JWT verification (032 §3) arrives as its own mode in phase 4.

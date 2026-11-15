@@ -638,6 +638,28 @@ async def manual_cleanup():
     count = await perform_cleanup()
     return {"status": "success", "removed_projects": count}
 
+@app.get("/projects/{project_id}/trace")
+def get_run_trace(project_id: uuid.UUID, fresh: bool = False):
+    """One run's end-to-end trace (Postgres + MLflow + scorecard + attempt capture), joined
+    per step for the UI's RUN TRACE view. Read-only; a sync handler, so FastAPI runs it in
+    the threadpool and the MLflow fetch never blocks the event loop."""
+    from gads.core import run_trace
+    try:
+        return run_trace.build_trace(project_id, fresh=fresh)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+
+@app.get("/projects/{project_id}/trace/calls/{span_id}")
+def get_run_trace_call(project_id: uuid.UUID, span_id: str):
+    """Prompt + response of one model call in the run's MLflow trace (loaded on demand)."""
+    from gads.core import run_trace
+    msg = run_trace.call_messages(str(project_id), span_id)
+    if msg is None:
+        raise HTTPException(status_code=404, detail="Call not found in the run's MLflow trace")
+    return msg
+
+
 @app.get("/projects/{project_id}/kernel")
 async def get_project_kernel(project_id: uuid.UUID):
     """Live namespace of a project's sandbox session (no side effects).

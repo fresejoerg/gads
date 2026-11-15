@@ -1186,14 +1186,26 @@ def render_grounding_panel():
 # --- MAIN LAYOUT ---
 render_banner()
 
-col_archive, col_orch, col_ground = st.columns([1.6, 3.2, 1.2])
+# A view switch rather than st.tabs: tabs execute every body on each rerun, so the
+# workspace's auto-refreshing fragments would keep running (and refetching) behind the
+# trace view, and vice versa. Only the selected view renders.
+# A radio, not st.segmented_control: the global button CSS above flattens the segmented
+# control's selected state, and clicking the active segment deselects it.
+_view = st.radio("View", ["Workspace", "Run Trace"], horizontal=True, key="main_view",
+                 label_visibility="collapsed")
 
-with col_archive:
-    render_knowledge_panel()
-    render_archive_panel()
+if _view == "Run Trace":
+    from gads.ui.trace_view import render_trace_view
+    render_trace_view(st.session_state.current_project_id)
+else:
+    col_archive, col_orch, col_ground = st.columns([1.6, 3.2, 1.2])
 
-with col_orch:
-    render_orchestrator_panel()
+    with col_archive:
+        render_knowledge_panel()
+        render_archive_panel()
 
-with col_ground:
-    render_grounding_panel()
+    with col_orch:
+        render_orchestrator_panel()
+
+    with col_ground:
+        render_grounding_panel()
