@@ -27,6 +27,7 @@ from gads.agents.plan_critique import PlanCritiqueAgent, PlanCritiqueInput, Plan
 from gads.agents.spec_drafter import SpecDrafterAgent, SpecDraftInput
 from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
+from gads.core import critique_ledger
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
 from gads.core.executor import ExecutionManager
 from gads.tools.sandbox import make_sandbox, bind_project, project_backend
@@ -1881,6 +1882,11 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         redundant_plots = []
         task_ids = []
         workflow_succeeded = False
+        # The attempt that reached synthesis still had failed/never-run tasks (only possible on
+        # the last attempt). Keys the pending cleanup, now that an honest report on a failed run
+        # can be approved (approach_docs/040).
+        final_exec_failed = False
+        critique = None  # final Critique verdict; None if the run never reached it
         dial_info = None  # delegation-dial rung info (approach_docs/013), set per plan
 
         while workflow_attempt < MAX_WORKFLOW_ATTEMPTS:
@@ -3217,7 +3223,20 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     sections=_preview_sections,
                 )
 
-            # 6. CRITIQUE
+            # 6. CRITIQUE (approach_docs/040): judges the REPORT. Execution outcomes reach it as
+            # deterministic RUN FACTS of this attempt; its task log is scoped to this attempt
+            # (superseded attempts and the follow-up lane would contradict the facts).
+            final_exec_failed = bool(failed_tasks or pending_tasks)
+            with Session(engine) as session:
+                _crit_all = session.exec(select(Task).where(Task.project_id == project_id)).all()
+                _order = {str(i): n for n, i in enumerate(task_ids)}
+                _crit_attempt = sorted((t for t in _crit_all if str(t.id) in _order),
+                                       key=lambda t: _order[str(t.id)])
+                run_facts = critique_ledger.build_run_facts(_crit_attempt)
+                _marker = "\n\n### GENERATED ARTIFACTS (THE BLACKBOARD)\n"
+                _crit_context = (critique_ledger.scoped_task_log(_crit_all, task_ids, instruction_id)
+                                 + (context[context.index(_marker):] if _marker in context else ""))
+            critique = None
             print(f"  [Workflow] Quality Assurance Critique (Attempt {workflow_attempt})...", flush=True)
             _tried_critique_model: set = set()  # models that already failed here (no ping-pong)
             while True:
@@ -3234,6 +3253,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     session.commit()
                     session.refresh(critique_task)
 
+                    _critique_task_id = str(critique_task.id)  # the row expires after commit
                     span = trace.span(name=f"Critique Attempt {workflow_attempt}")
                     trace_context.get().update({"agent_name": "Critique", "task_id": str(critique_task.id), "parent_span_id": span.id, "stage": "Critique", "attempt": workflow_attempt, "escalation_count": None})
 
@@ -3241,45 +3261,80 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                         critique_agent = CritiqueAgent(model=critique_model) 
                         critique_res = await critique_agent.run(CritiqueInput(
                             objective=objective,
-                            context_artifacts=context,
+                            context_artifacts=_crit_context,
                             synthesis_narrative=final_synth.narrative,
                             synthesis_takeaways=final_synth.key_takeaways,
-                            dashboard_html=dashboard_md # Now passing distilled Markdown!
+                            dashboard_html=dashboard_md,  # distilled Markdown preview
+                            run_facts=run_facts,
                         ))
                         critique = critique_res.content
                         span.end(output=critique.model_dump())
 
+                        _verdict = critique_ledger.verdict_record(critique)
                         critique_task.status = "completed"
-                        critique_task.result_json = {"stdout": f"Approved: {critique.is_approved}", "model_used": critique_model,
-                                                     "usage": usage_snapshot(critique_task.id)}
+                        critique_task.result_json = {
+                            "stdout": critique.critique_feedback, "model_used": critique_model,
+                            "usage": usage_snapshot(critique_task.id), **_verdict}
                         session.add(critique_task)
                         session.commit()
-                        break 
+                        break
                     except Exception as e:
                         _tried_critique_model.add(critique_model)
                         next_model = get_next_model_dynamic(critique_model, hierarchy, exclude=_tried_critique_model)
-
+                        critique_task.status = "failed"
+                        critique_task.error = f"{type(e).__name__}: {e}"[:2000]
+                        session.add(critique_task)
+                        session.commit()
                         if next_model:
-                            critique_task.status = "failed"
-                            session.add(critique_task)
-                            session.commit()
                             critique_model = next_model
                             continue
-                        else: raise e
+                        # Every model raised: report anyway with no verdict instead of aborting
+                        # the run before its dashboard is written.
+                        span.end(output={"error": str(e)})
+                        print(f"  [Critique] ⚠️ No verdict ({e}). Reporting without approval.", flush=True)
+                        break
 
-            if critique.is_approved:
-                redundant_plots = critique.redundant_artifacts
-                workflow_succeeded = True
-                break
-            else:
-                critique_feedback = critique.critique_feedback
+            # A Critique verdict is final for this run: no replan (approach_docs/040). Findings
+            # go to the critique ledger for cross-run aggregation, not back into the pipeline.
+            workflow_succeeded = bool(critique and critique.is_approved)
+            redundant_plots = critique.redundant_artifacts if critique else []
+            try:
+                _proj = None
+                with Session(engine) as session:
+                    _proj = session.get(Project, project_id)
+                _rid = (knowledge_report.recipe_id if knowledge_report else None) or spec_hints.get("recipe_id")
+                _rec = registry.get_recipe(_rid) if _rid else None
+                critique_ledger.append({
+                    "project_id": str(project_id),
+                    "task_id": _critique_task_id,
+                    "spec": ((_proj.last_state_json or {}).get("spec_filename") if _proj else None),
+                    "recipe_id": _rid,
+                    "recipe_version": getattr(_rec, "version", None),
+                    "plan": "recipe_compiled" if plan_is_deterministic else "planner_drafted",
+                    "workflow_attempt": workflow_attempt,
+                    "routing_mode": get_routing_mode(),
+                    "engine_id": engine_id,
+                    "exec_models": sorted({m for m in (critique_ledger.model_used(t) for t in _crit_attempt) if m}),
+                    "critique_model": critique_model,
+                    # The model that wrote the prose being judged: for report findings, the
+                    # one being measured.
+                    "synthesizer_model": synthesizer_model,
+                    "prompt_version": prompt_version,
+                    "run_failed": final_exec_failed,
+                    **(critique_ledger.verdict_record(critique) if critique
+                       else {"critique_policy": critique_ledger.CRITIQUE_POLICY, "approved": None,
+                             "findings": [], "redundant_artifacts": [], "error": "no verdict"}),
+                })
+            except Exception as _cl_exc:
+                print(f"  [Critique] ledger write skipped: {_cl_exc}", flush=True)
+            break
 
         # Clean up pending tasks left over when MAX_WORKFLOW_ATTEMPTS is exhausted.
         # Without this, those tasks stay "pending" forever and block monitoring loops.
         # Scoped to the PROJECT, not this attempt's task_ids: every replan leaves its own
         # never-run downstream tasks pending, and filtering on the last attempt's ids missed
         # attempts 1..N-1 (runs 4653ffae/50bd2bf3/22b8557a all kept 2-attempt-old pendings).
-        if not workflow_succeeded:
+        if not workflow_succeeded or final_exec_failed:
             with Session(engine) as session:
                 leftover = session.exec(
                     select(Task).where(Task.project_id == project_id, Task.status == "pending")
@@ -3397,8 +3452,13 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 # A fine-tuned checkpoint is a DISTINCT engine, never a
                 # continuation of the baseline (approach_docs/031 §5).
                 "engine_id": engine_id,
-                "outcome": "pass" if (workflow_succeeded and failed_count == 0) else "fail",
-                "workflow_succeeded": workflow_succeeded,
+                # Policy 2 (approach_docs/040): outcome is execution only; the Critique's
+                # verdict, an LLM judgment, is its own field. Policy-1 rows (no
+                # critique_policy) required approval for both outcome and workflow_succeeded.
+                "outcome": "pass" if failed_count == 0 else "fail",
+                "workflow_succeeded": failed_count == 0,
+                "critique_approved": (critique.is_approved if critique is not None else None),
+                "critique_policy": critique_ledger.CRITIQUE_POLICY,
                 "failed_tasks": failed_count,
                 "workflow_attempts": workflow_attempt,
                 # pass@model reporting — model-only vs fallback-assisted (never collapsed).

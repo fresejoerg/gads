@@ -434,10 +434,18 @@ def rebuild_dashboard(project_id: uuid.UUID, workspace_dir: str) -> Optional[str
                                  key=lambda t: t.created_at or datetime.min)
             last_synth = (synth_tasks[-1].result_json or {}) if synth_tasks else {}
 
+        # The last Critique's redundant plots stay out of a rebuilt dashboard too (approach_docs/040).
+        crit_tasks = sorted([t for t in tasks if t.assigned_to == "Critique" and t.status == "completed"],
+                            key=lambda t: t.created_at or datetime.min)
+        redundant = [r.lower() for r in ((crit_tasks[-1].result_json or {}).get("redundant_artifacts") or [])
+                     if r] if crit_tasks else []
+
         main_artifacts, by_instruction = [], {}
         for a in artifacts:
             cj = a.content_json or {}
             iid = cj.get("instruction_id") if cj.get("followup") else None
+            if not iid and any(r in (a.description or "").lower() for r in redundant):
+                continue
             (by_instruction.setdefault(iid, []) if iid else main_artifacts).append(a)
 
         # One section per follow-up instruction, oldest first, carrying that task's stdout.

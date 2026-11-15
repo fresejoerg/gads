@@ -444,6 +444,10 @@ def _step(t, *, ordinal: int, node_title: Optional[str], spans_by_task, calls_by
             "narrative": rj.get("narrative"), "takeaways": rj.get("takeaways"),
             "section_notes": rj.get("section_notes"),
             "recipe_id": rj.get("recipe_id"), "recipe_sections": rj.get("recipe_sections"),
+            # Typed Critique verdict (approach_docs/040); absent on older runs.
+            "critique": ({k: rj.get(k) for k in ("approved", "critique_policy", "findings",
+                                                  "redundant_artifacts")}
+                         if "approved" in rj else None),
         },
         "generations": gens,
         "calls": [c["span_id"] for c in calls],
@@ -535,9 +539,20 @@ def _attention(steps, groups, ev, sources, totals) -> List[Dict[str, Any]]:
                     "text": f"Replanned {len(replans)}×" + (" — " + "; ".join(why) if why else "")})
     if ev:
         crit = (ev.get("llm_judgments") or {}).get("critique_attempts")
-        if crit and crit > 1:
+        typed = [s for s in steps if s.get("agent") == "Critique" and (s.get("result") or {}).get("critique")]
+        if typed:
+            cs = typed[-1]
+            for f in cs["result"]["critique"].get("findings") or []:
+                if f.get("severity") not in ("blocker", "warning"):
+                    continue
+                where = f" [{f['section']}]" if f.get("section") else ""
+                out.append({"severity": "warning" if f["severity"] == "blocker" else "info",
+                            "task_id": cs["task_id"],
+                            "text": f"Critique {f['severity']} ({f.get('category')}){where}: {f.get('finding')}"})
+        elif crit and crit > 1:
+            # Policy-1 runs: a rejection replanned; the count includes failed model escalations.
             out.append({"severity": "info", "task_id": None,
-                        "text": f"Critique rejected the synthesis {crit - 1}× before approving"})
+                        "text": f"Critique ran {crit}× (rejections or model escalations)"})
         for c in ev.get("checks", []):
             if c.get("status") == "fail" and not c.get("critical"):
                 out.append({"severity": "info", "task_id": None, "node": c.get("node"),

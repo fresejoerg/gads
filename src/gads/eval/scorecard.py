@@ -226,6 +226,9 @@ def evaluate(rec: RunRecord, include_benchmark: bool = True) -> Dict[str, Any]:
         "llm_judgments": {
             # Recorded for context only. NOT rubrics, never part of the verdict.
             "critique_attempts": len(critique),
+            # Typed verdict (approach_docs/040), only when the run recorded one, so re-scoring
+            # older runs leaves their cards unchanged.
+            **_critique_verdict(critique),
             "completeness_verifier_ran": bool(cv),
             "dial_ledger_outcome": (dial or {}).get("outcome"),
         },
@@ -235,6 +238,18 @@ def evaluate(rec: RunRecord, include_benchmark: bool = True) -> Dict[str, Any]:
             "commit": _git_commit(),
         },
     }
+
+
+def _critique_verdict(critique_tasks) -> Dict[str, Any]:
+    done = [t for t in critique_tasks if t.status == "completed"
+            and "approved" in (t.result_json or {})]
+    if not done:
+        return {}
+    rj = done[-1].result_json or {}
+    return {"critique_approved": rj.get("approved"),
+            "critique_policy": rj.get("critique_policy"),
+            "critique_blockers": rj.get("n_blockers", 0),
+            "critique_warnings": rj.get("n_warnings", 0)}
 
 
 def evaluate_run(project_id, include_benchmark: bool = True) -> Dict[str, Any]:
