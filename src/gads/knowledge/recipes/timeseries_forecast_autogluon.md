@@ -1,6 +1,6 @@
 ---
 id: timeseries_forecast.autogluon.standard
-version: 1.4.0
+version: 1.5.0
 schema_version: 1
 author: gads-core
 
@@ -79,18 +79,23 @@ dag:
       Then read the scores with the pre-loaded native, exactly:
       `scores = gads_forecast_scores(predictor_ts, ts_df)`,
       `best_model_mase = scores["best_model_mase"]`,
-      `seasonal_naive_mase = scores["seasonal_naive_mase"]`. It undoes AutoGluon's negated
-      scores and selects the SeasonalNaive row (the baseline on the identical window); do not
+      `seasonal_naive_mase = scores["seasonal_naive_mase"]`,
+      `interval_coverage = scores["interval_coverage"]`, `interval_n = scores["interval_n"]`.
+      It undoes AutoGluon's negated scores, selects the SeasonalNaive row (the baseline on the
+      identical window) and measures how many held-out points fall inside the 80% band; do not
       read the leaderboard by hand.
     depends_on: [prepare_timeseries_dataframe]
     worker_tier: T2
-    produces: [predictor_ts, prediction_length, best_model_mase, seasonal_naive_mase]
+    produces: [predictor_ts, prediction_length, best_model_mase, seasonal_naive_mase,
+               interval_coverage, interval_n]
     attached_skills: [autogluon_timeseries]
     postconditions:
       - "predictor_ts is not None"
       - "isinstance(best_model_mase, float)"
       - "isinstance(seasonal_naive_mase, float)"
-    required_metrics: [best_model_mase, seasonal_naive_mase, prediction_length]
+      - "isinstance(interval_coverage, float)"
+    required_metrics: [best_model_mase, seasonal_naive_mase, prediction_length,
+                       interval_coverage, interval_n]
 
   - id: generate_forecasts_and_visualize
     intent: >
@@ -102,8 +107,10 @@ dag:
       and `viz["trend_up"]`/`viz["trend_down"]`. Print `viz["summary"]`. Then write ONE
       insight with gads_emit_insight("figure_1_forecast.json", <text>): the horizon
       (`prediction_length`), the best model, best_model_mase vs seasonal_naive_mase (the
-      model earns its keep only if best_model_mase < seasonal_naive_mase), and the dominant
-      trend from the summary. Do NOT call MASE < 1 "beating seasonal-naive". Do nothing else
+      model earns its keep only if best_model_mase < seasonal_naive_mase), the 80% interval's
+      held-out coverage as "round(interval_coverage * interval_n) of interval_n points inside
+      the 80% prediction interval", and the dominant trend from the summary. Do NOT call MASE
+      < 1 "beating seasonal-naive". Do nothing else
       in this step: no refitting, no reconversion, no other charts.
     depends_on: [train_forecast_model]
     worker_tier: T2
@@ -123,6 +130,7 @@ invariants:
   - "ITEM_ID: every dataset needs a series-identifier column; add a constant one for a single series."
   - "PREDICTION_LENGTH: derive from the data (~10% of median series length, min 1). Never hardcode."
   - "BASELINE COMPARISON: always report best_model_mase against seasonal_naive_mase from the same leaderboard (same validation window). The model earns its keep only if it is lower. MASE < 1 is NOT that test: it compares against the in-sample seasonal-naive error, and seasonal-naive itself exceeds 1 out of sample on trending data."
+  - "UNCERTAINTY CLAIMS: the band is a PREDICTION interval, not a confidence interval. Describe it only through its measured held-out coverage (k of n points inside vs the nominal 80%). Never call it calibrated, well calibrated or reliable: with this few points the coverage is coarse, and the window also chose the model."
   - "PERSIST: save the fitted predictor as model_timeseries.joblib."
 ---
 
@@ -134,7 +142,9 @@ forecasting models in one call, handling validation splitting and seasonality
 internally — eliminating the classic failure modes of hand-rolled ARIMA/Prophet
 pipelines (wrong frequency strings, missing seasonality, validation leakage). The recipe
 keeps the forecasting judgments — horizon derived from the data, baseline comparison,
-uncertainty bands in the deliverable — and delegates API mechanics to the
+uncertainty bands in the deliverable with their held-out coverage measured (1.5.0: reports
+had called the band "well calibrated" with nothing measured, a recurring Critique finding) —
+and delegates API mechanics to the
 `autogluon_timeseries` skill.
 
 ## When to use

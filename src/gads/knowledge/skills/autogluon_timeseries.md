@@ -53,6 +53,8 @@ import joblib; joblib.dump(predictor_ts, 'model_timeseries.joblib')
 scores = gads_forecast_scores(predictor_ts, ts_df)    # pre-loaded native
 best_model_mase = scores["best_model_mase"]            # positive MASE (AutoGluon's sign undone)
 seasonal_naive_mase = scores["seasonal_naive_mase"]    # SeasonalNaive on the SAME window
+interval_coverage = scores["interval_coverage"]        # share of held-out points inside the 80% band
+interval_n = scores["interval_n"]                      # how many held-out points that share is over
 ```
 
 **Reproducibility caveat:** `time_limit`/`presets` make the trained ensemble depend on
@@ -74,6 +76,10 @@ by hand: its index is a plain integer (`leaderboard.loc['SeasonalNaive']` raises
 AutoGluon negates error metrics. Do not read "MASE < 1" as "beats seasonal-naive"
 — MASE is scaled by the in-sample seasonal-naive error, and on trending data seasonal-naive itself
 scores well above 1 out of sample (AirPassengers: 1.94).
+
+The quantile band is a **prediction** interval. Describe it by its measured coverage
+(`interval_coverage` over `interval_n` held-out points vs nominal 0.8), never as "well calibrated":
+a dozen points cannot establish calibration (AirPassengers: 14 of 14 inside, i.e. a wide band).
 
 ## Scale limit
 

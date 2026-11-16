@@ -123,12 +123,25 @@ def gads_forecast_scores(predictor_ts, ts_df):
 
     Returns: best_model, best_model_mase, seasonal_naive_mase (NaN if no SeasonalNaive row),
     beats_seasonal_naive, leaderboard (DataFrame, sorted best first, with a positive `mase`
-    column).
+    column), and the prediction-interval check: interval_coverage (share of held-out points
+    inside the [lo, hi] quantile band), interval_nominal (hi - lo, e.g. 0.8),
+    interval_n (held-out points), interval_quantiles [lo, hi]. Coverage values are NaN if the
+    check could not run; the MASE part never depends on it.
 
     The correct test of "the model earns its keep" is best_model_mase < seasonal_naive_mase
     on the SAME window. It is NOT MASE < 1: MASE is scaled by the in-sample seasonal-naive
     error, and on trending data seasonal-naive itself scores > 1 out of sample.
+
+    Coverage is measured on that same window: the last `prediction_length` steps of each
+    series are cut off, forecast from the rest, and compared with the band. Why: reports
+    called the 80% band "well calibrated" with no measurement behind it (critique ledger,
+    7 runs). Caveats: AutoGluon used this window for model selection and ensemble weights, so
+    coverage is mildly optimistic, and with few points it is coarse (14 points: SE ~ 0.11).
+    Report it as "k of n points", not as a calibrated/uncalibrated verdict.
     """
+    import numpy as np
+    import pandas as pd
+
     lb = predictor_ts.leaderboard(ts_df, silent=True).copy()
     lb["mase"] = -lb["score_val"].astype(float)
     lb = lb.sort_values("mase").reset_index(drop=True)
@@ -141,9 +154,36 @@ def gads_forecast_scores(predictor_ts, ts_df):
           f"SeasonalNaive MASE={seasonal_naive_mase:.4f} on the same window | "
           f"beats seasonal-naive: {beats}")
     print(lb[["model", "mase"]].to_string(index=False))
+
+    cov = {"interval_coverage": float("nan"), "interval_nominal": float("nan"),
+           "interval_n": 0, "interval_quantiles": [None, None]}
+    try:
+        h = int(predictor_ts.prediction_length)
+        target = predictor_ts.target
+        past = ts_df.slice_by_timestep(None, -h)
+        actual = pd.DataFrame(ts_df.slice_by_timestep(-h, None))[[target]]
+        fc = pd.DataFrame(predictor_ts.predict(past))
+        qcols = {}
+        for c in fc.columns:
+            try:
+                qcols[float(c)] = c
+            except (TypeError, ValueError):
+                pass
+        lo, hi = (0.1, 0.9) if (0.1 in qcols and 0.9 in qcols) else (min(qcols), max(qcols))
+        j = actual.join(fc[[qcols[lo], qcols[hi]]], how="inner").dropna()
+        y = j[target].to_numpy(dtype=float)
+        inside = (y >= j[qcols[lo]].to_numpy(dtype=float)) & (y <= j[qcols[hi]].to_numpy(dtype=float))
+        cov = {"interval_coverage": float(np.mean(inside)) if len(y) else float("nan"),
+               "interval_nominal": round(hi - lo, 4), "interval_n": int(len(y)),
+               "interval_quantiles": [lo, hi]}
+        print(f"[gads_forecast_scores] {int(round((hi - lo) * 100))}% interval coverage on the same "
+              f"window: {int(inside.sum())} of {len(y)} held-out points inside "
+              f"({cov['interval_coverage']:.2f} vs nominal {hi - lo:.2f})")
+    except Exception as e:
+        print(f"[gads_forecast_scores] interval coverage not computed: {type(e).__name__}: {e}")
     return {"best_model": best_model, "best_model_mase": best_model_mase,
             "seasonal_naive_mase": seasonal_naive_mase, "beats_seasonal_naive": beats,
-            "leaderboard": lb}
+            "leaderboard": lb, **cov}
 
 
 def gads_timeseries_fit(df, target_col, timestamp_col, item_id_col=None,
