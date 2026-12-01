@@ -155,6 +155,8 @@ async def catch_exceptions_middleware(request, call_next):
 
 registry = KnowledgeRegistry("src/gads/knowledge/recipes")
 WORKSPACE_ROOT = config.WORKSPACE_ROOT  # GADS_WORKSPACE_ROOT (core/config.py)
+# Synthesizer task log: each step is labelled by its node id + this many chars of description.
+SYNTH_TASK_LABEL_CHARS = 200
 
 # Stdout phrases that mean the task code gave up on the real data (defined in
 # core/stdout_clean.py so offline evaluators can import it without the app).
@@ -3115,12 +3117,13 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     trace_context.get().update({"agent_name": "Synthesizer", "task_id": str(synth_task.id), "parent_span_id": span.id, "stage": "Synthesis", "attempt": workflow_attempt, "escalation_count": None})
 
                     all_tasks = session.exec(select(Task).where(Task.project_id == project_id)).all()
-                    task_log_parts = []
-                    for t in all_tasks:
-                         status_str = t.status.upper()
-                         summary = (t.result_json or {}).get("orchestrator_summary", "No summary available.")
-                         task_log_parts.append(f"- Task: {t.description}\n  Status: {status_str}\n  Result: {summary}")
-                    
+                    # Current attempt only, with short step labels: the full log (every task of
+                    # every attempt, each with its whole recipe intent) grew with every replan and
+                    # overflowed a 55k local context (run 9d4a82be). Per-step evidence reaches the
+                    # Synthesizer through the pipeline sections below.
+                    _synth_log = critique_ledger.scoped_task_log(
+                        all_tasks, task_ids, instruction_id, description_cap=SYNTH_TASK_LABEL_CHARS)
+
                     artifacts = session.exec(select(Artifact).where(Artifact.project_id == project_id)).all()
                     artifact_evidence = []
                     for a in artifacts:
@@ -3130,7 +3133,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                         summary = summarize_artifact(fpath) if fpath else f"Artifact: {a.description}"
                         artifact_evidence.append(f"### ARTIFACT: {a.description}\nSource: {fname or 'In-Memory'}\nContent Summary: {summary}")
                     
-                    context = "### TASK EXECUTION LOG\n" + "\n\n".join(task_log_parts) + \
+                    context = _synth_log + \
                               "\n\n### GENERATED ARTIFACTS (THE BLACKBOARD)\n" + \
                               ( "\n\n".join(artifact_evidence) if artifact_evidence else "NO ARTIFACTS GENERATED.")
 

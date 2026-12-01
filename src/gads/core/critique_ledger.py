@@ -70,11 +70,25 @@ def build_run_facts(attempt_tasks: Iterable[Any]) -> str:
     return head + ("\n" + "\n".join(lines) if lines else "")
 
 
+def _short_description(t: Any, cap: int) -> str:
+    """A step label for a prompt: the recipe node id plus the description's first line, capped.
+    A recipe node's description is its whole intent (up to ~5.5k chars); a reader of the log
+    needs which step it was and what it produced, not the instructions it was given."""
+    desc = getattr(t, "description", None) or ""
+    first = _first_line(desc, cap)
+    label = first + ("…" if len(desc.strip()) > len(first) else "")
+    node = _node_id(t)
+    return f"[{node}] {label}" if node else label
+
+
 def scoped_task_log(all_tasks: Iterable[Any], attempt_task_ids: Iterable[Any],
-                    instruction_id: Any = None) -> str:
-    """The task log for the Critique: pre-plan stages of the main workflow plus the current
-    attempt's execution tasks. Superseded attempts and the follow-up lane are left out, so
-    the log doesn't contradict RUN FACTS with old FAILED rows."""
+                    instruction_id: Any = None, description_cap: Optional[int] = None) -> str:
+    """The task log for the Critique and the Synthesizer: pre-plan stages of the main workflow
+    plus the current attempt's execution tasks. Superseded attempts and the follow-up lane are
+    left out, so the log doesn't contradict RUN FACTS with old FAILED rows, and its size doesn't
+    grow with every replan (resume re-creates all nodes each attempt; three attempts of a
+    10-node recipe overflowed a 55k local context, run 9d4a82be). `description_cap` replaces
+    each description with a short step label (`_short_description`)."""
     ids = {str(i) for i in attempt_task_ids}
     tasks = sorted(all_tasks, key=lambda t: (getattr(t, "created_at", None) is None,
                                              getattr(t, "created_at", None) or 0))
@@ -87,7 +101,8 @@ def scoped_task_log(all_tasks: Iterable[Any], attempt_task_ids: Iterable[Any],
                                               and t.created_at < first_planner.created_at))
         if str(t.id) in ids or (pre_plan and t.assigned_to in _PRE_PLAN_STAGES):
             summary = (t.result_json or {}).get("orchestrator_summary", "No summary available.")
-            out.append(f"- Task: {t.description}\n  Status: {t.status.upper()}\n  Result: {summary}")
+            desc = t.description if description_cap is None else _short_description(t, description_cap)
+            out.append(f"- Task: {desc}\n  Status: {t.status.upper()}\n  Result: {summary}")
     return "### TASK EXECUTION LOG (current attempt)\n" + "\n\n".join(out)
 
 

@@ -115,6 +115,17 @@ check("log: pre-plan stage kept", "Task: Router" in log)
 check("log: current attempt kept", log.count("Task: CodeGenerator") == 3, log.count("Task: CodeGenerator"))
 check("log: superseded attempt and follow-up lane dropped", "KeyError" not in log and log.count("FAILED") == 1)
 
+# Synthesizer variant: long recipe intents become short step labels (run 9d4a82be overflowed
+# a 55k local context on 3 attempts x 10 full intents).
+long_n = task("CodeGenerator", "completed", 4, node="train", model="local_model")
+long_n.description = "Train the model on X_train.\n" + "Detailed instructions. " * 300
+slog = critique_ledger.scoped_task_log([router, plan2, long_n], [long_n.id], iid, description_cap=60)
+check("short log: node id label + first line", "Task: [train] Train the model on X_train." in slog, slog)
+check("short log: intent body dropped", "Detailed instructions" not in slog and len(slog) < 400, len(slog))
+check("short log: result summary kept", "Result: CodeGenerator summary" in slog, slog)
+check("short log: uncapped call unchanged", "Detailed instructions" in critique_ledger.scoped_task_log(
+    [router, plan2, long_n], [long_n.id], iid))
+
 rec = critique_ledger.verdict_record(o)
 check("verdict record", rec["approved"] is False and rec["n_blockers"] == 1 and rec["n_warnings"] == 1
       and rec["critique_policy"] == critique_ledger.CRITIQUE_POLICY, rec)
