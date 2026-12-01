@@ -77,3 +77,10 @@ unsloth_compiled_cache/
 research/finetune/
 research/consistency/
 research/consistency_run.log
+
+# Hosted deployment: secrets and local-test material never committed
+deploy/hosted/.env
+deploy/hosted/*.env
+deploy/hosted/local-test/
+deploy/hosted/datasets/*
+!deploy/hosted/datasets/.gitkeep

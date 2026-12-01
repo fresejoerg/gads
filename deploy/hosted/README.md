@@ -1,0 +1,104 @@
+# Hosted GADS (`gads.frese.ai`)
+
+Plan and reasoning: `approach_docs/032_hosted_gads.md`. This folder is the deployment.
+
+```
+Browser ──https──▶ Cloudflare (Access login, Tunnel) ──▶ cloudflared ─┬─▶ streamlit :8003  (gads.frese.ai)
+                                                                      └─▶ backend   :8001  (api.gads.frese.ai)
+backend ──▶ postgres (gads DB) · litellm ──▶ cloud providers / lmstudio-home (Tailscale) · Modal sandboxes
+```
+
+| File | What it is |
+|---|---|
+| `compose.yaml` | The stack: postgres, litellm, backend, streamlit, cloudflared. No published ports. |
+| `Dockerfile` (+ `Dockerfile.dockerignore`) | The app image (backend and UI). Code only: no research data, logs or `.env`. |
+| `litellm_config.yaml` | **Generated** by `build_litellm_config.py` from `MyLocalStack/config/litellm_config.yaml`. |
+| `postgres-init/` | Creates the `gads` and `litellm` databases with separate roles on first start. |
+| `.env.example` | Every secret and setting. Copy to `.env` on the VM. |
+| `datasets/` | Sample data offered to testers (contents not committed). |
+| `local_test.py`, `compose.local-test.yaml`, `Caddyfile.local-test` | Run the whole stack on your machine first (below). |
+
+## 1. Test locally first
+
+Everything except Cloudflare and Tailscale is exercised: the image, compose, Postgres, the
+hosted proxy config, token verification, the hosted-mode switches, uploads and a Modal run.
+A small Caddy stands in for Cloudflare Access: it serves a locally generated key set and adds a
+signed token to every request, and the backend verifies it as in production.
+
+```bash
+uv run python deploy/hosted/local_test.py setup      # key, key set, 12 h admin token, env file
+C="docker compose -f deploy/hosted/compose.yaml -f deploy/hosted/compose.local-test.yaml \
+   --env-file deploy/hosted/local-test/local-test.env"
+$C up -d --build
+# UI: http://localhost:8103 (you are admin@gads.test)   API: http://localhost:8101
+uv run python deploy/hosted/local_test.py token tester1@gads.test   # a second user, for curl
+$C down            # add -v to drop the test volumes
+```
+
+Model calls go to your **local** LiteLLM proxy with the backend's existing key (the hosted
+proxy container starts too, to check its config); sandboxes run on Modal under the app
+`gads-sandbox-hosted-test`. Runs cost real (small) money.
+
+## 2. One-time setup
+
+**Cloudflare** (free plan)
+1. Add `frese.ai` to Cloudflare and switch the nameservers at Porkbun. Before switching,
+   check that Cloudflare imported every existing record (MX, TXT verification records).
+2. Zero Trust → Networks → Tunnels: create a tunnel (Docker connector). Copy its token to
+   `CF_TUNNEL_TOKEN`. Public hostnames:
+   - `gads.frese.ai` → `http://streamlit:8003`
+   - `api.gads.frese.ai` → `http://backend:8001`
+3. Zero Trust → Access → Applications: one self-hosted application covering **both**
+   hostnames, policy "Allow" on an email allow-list (inviting a tester = adding an email).
+   Copy its **AUD tag** to `GADS_CF_ACCESS_AUD` and the team domain
+   (`<team>.cloudflareaccess.com`) to `GADS_CF_ACCESS_TEAM_DOMAIN`.
+
+**VM** (032 suggests Hetzner, ~4 vCPU / 8 GB)
+1. Docker Engine + compose plugin; unattended security upgrades.
+2. Tailscale on the **host** (`tailscale up --ssh`); firewall: deny all inbound (SSH only
+   over Tailscale). On the home machine, LM Studio listens on its tailnet address, and a
+   Tailscale ACL lets only the VM reach port 1234. Put the home machine's `tailscale ip -4`
+   in `HOME_LMSTUDIO_IP`. Leave it empty to run without `local_model`.
+3. `git clone` the repo; `cp deploy/hosted/.env.example deploy/hosted/.env`; fill it in;
+   `chmod 600 deploy/hosted/.env`.
+
+## 3. First start
+
+```bash
+cd GADS
+export GADS_COMMIT=$(git rev-parse --short HEAD)
+docker compose -f deploy/hosted/compose.yaml up -d --build postgres litellm
+# The backend's proxy key: a virtual key with a daily budget (never the master key).
+docker compose -f deploy/hosted/compose.yaml exec litellm python3 -c "
+import os, json, urllib.request as u
+r = u.Request('http://localhost:4000/key/generate', method='POST',
+    headers={'Authorization': 'Bearer ' + os.environ['LITELLM_MASTER_KEY'], 'Content-Type': 'application/json'},
+    data=json.dumps({'key_alias': 'gads-backend', 'max_budget': 15, 'budget_duration': '1d',
+                     'metadata': {'allowed_passthrough_routes': ['/lmstudio/api/v0/models']}}).encode())
+print(json.load(u.urlopen(r))['key'])"
+# put the printed key in .env as GADS_PROXY_KEY, then:
+docker compose -f deploy/hosted/compose.yaml up -d --build
+```
+
+Check: `https://gads.frese.ai` asks for the Access login, then shows GADS with you as admin.
+Upload a file, run it on a cloud model, then (machine on) on `local_model`.
+
+## 4. Deploy an update
+
+```bash
+git pull && export GADS_COMMIT=$(git rev-parse --short HEAD) \
+  && docker compose -f deploy/hosted/compose.yaml up -d --build
+```
+
+A restart abandons runs in flight (the workflow is an in-process task); deploy when idle.
+
+## Keeping generated files current
+
+- `uv run python deploy/hosted/build_litellm_config.py --check` — the proxy config vs. the local one.
+- `PYTHONPATH=src uv run python scripts/export_error_priors.py --check` — the error-ledger seed.
+
+## Not yet (032 phase 4/5)
+
+Backups (nightly `pg_dump` of both databases + the workspaces volume, off-site, 14 days;
+`LITELLM_SALT_KEY` stored separately), an uptime check on `api.gads.frese.ai/health`, Modal
+cost capture and per-user sandbox caps, sandbox egress policy, workspace retention.

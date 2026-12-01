@@ -98,9 +98,8 @@ def _jwks_client():
     global _JWKS_CLIENT
     if _JWKS_CLIENT is None:
         import jwt
-        _JWKS_CLIENT = jwt.PyJWKClient(
-            f"https://{config.cf_access_team_domain()}/cdn-cgi/access/certs",
-            cache_keys=True, lifespan=3600, timeout=10)
+        _JWKS_CLIENT = jwt.PyJWKClient(config.cf_access_certs_url(),
+                                       cache_keys=True, lifespan=3600, timeout=10)
     return _JWKS_CLIENT
 
 

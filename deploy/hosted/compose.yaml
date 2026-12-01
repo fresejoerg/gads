@@ -1,0 +1,131 @@
+# Hosted GADS (gads.frese.ai), approach_docs/032 §2/§11. On the VM, from the repo root:
+#   GADS_COMMIT=$(git rev-parse --short HEAD) docker compose -f deploy/hosted/compose.yaml up -d --build
+# Secrets come from deploy/hosted/.env (root-only, never committed; see .env.example).
+#
+# No service publishes a port: the only way in is cloudflared's outbound tunnel, behind
+# Cloudflare Access. The sandbox is Modal (one per project), LM Studio stays at home and is
+# reached over Tailscale, which runs on the VM host (not in compose; see README).
+
+name: gads-hosted
+
+x-app-env: &app-env
+  GADS_DEPLOYMENT: hosted
+  GADS_DATABASE_URL: postgresql://gads:${GADS_DB_PASSWORD:?}@postgres:5432/gads
+  GADS_WORKSPACE_ROOT: /data/workspaces
+  GADS_DATASETS_ROOT: /data/datasets
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      GADS_DB_PASSWORD: ${GADS_DB_PASSWORD:?}
+      LITELLM_DB_PASSWORD: ${LITELLM_DB_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  litellm:
+    # The exact image the local stack runs (LiteLLM 1.105.0), pinned by digest.
+    image: ghcr.io/berriai/litellm@sha256:a69f5f0c56b868d2fdfce7abfb037fed947b70ede202047ffc19c14dc96ab90a
+    restart: unless-stopped
+    # No --detailed_debug: it logs prompt payloads.
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:?}@postgres:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?}
+      # Encrypts stored keys in the litellm DB. Never change it once set; back it up apart
+      # from the database dumps (032 §11).
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?}
+      # The admin's gateway keys (testers send their own per request, HOSTED-2a).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
+      # No OTEL_* here: the proxy's OTel logger also emits service-timing traces for every
+      # key, i.e. cross-tenant metadata (032 §2).
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    extra_hosts:
+      # LM Studio at home over Tailscale (litellm_config.yaml calls it lmstudio-home).
+      # Unset = unreachable, which GADS reports as "home model offline".
+      - "lmstudio-home:${HOME_LMSTUDIO_IP:-127.0.0.1}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: deploy/hosted/Dockerfile
+      args:
+        GADS_COMMIT: ${GADS_COMMIT:-unknown}
+    image: gads-hosted-app:${GADS_COMMIT:-latest}
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      GADS_AUTH: cf_access
+      GADS_CF_ACCESS_TEAM_DOMAIN: ${GADS_CF_ACCESS_TEAM_DOMAIN:?}
+      GADS_CF_ACCESS_AUD: ${GADS_CF_ACCESS_AUD:?}
+      GADS_ADMIN_EMAIL: ${GADS_ADMIN_EMAIL:?}
+      GADS_SECRET_KEY: ${GADS_SECRET_KEY:?}
+      LITELLM_BASE_URL: http://litellm:4000/v1
+      # GADS reads its proxy key from LITELLM_MASTER_KEY. Here it is the gads-backend
+      # VIRTUAL key (budget-capped), not the proxy's master key; see README "First start".
+      LITELLM_MASTER_KEY: ${GADS_PROXY_KEY:?}
+      GADS_SANDBOX_BACKEND: modal
+      GADS_MODAL_IMAGE_ID: ${GADS_MODAL_IMAGE_ID:?}
+      GADS_MODAL_APP: ${GADS_MODAL_APP:-gads-sandbox-hosted}
+      MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:?}
+      MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:?}
+      GADS_UPLOAD_MAX_MB: "100"   # Cloudflare free plan: 100 MB request body limit
+      # Hosted defaults already: capture off, tracing off, docs off (HOSTED-4b).
+    volumes:
+      - workspaces:/data/workspaces
+      - research:/app/research          # hosted's own ledgers, scorecards, per-user error ledgers
+      - ./datasets:/data/datasets:ro    # sample data offered to testers (may be empty)
+    depends_on:
+      postgres:
+        condition: service_healthy
+      litellm:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)"]
+      interval: 15s
+      retries: 10
+      start_period: 30s
+
+  streamlit:
+    image: gads-hosted-app:${GADS_COMMIT:-latest}
+    restart: unless-stopped
+    command: ["streamlit", "run", "src/gads/ui/streamlit_app.py",
+              "--server.port", "8003", "--server.address", "0.0.0.0", "--server.headless", "true"]
+    environment:
+      <<: *app-env
+      GADS_BACKEND_URL: http://backend:8001                       # server-side calls
+      GADS_BACKEND_PUBLIC_URL: ${GADS_BACKEND_PUBLIC_URL:?}        # links the browser opens
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    restart: unless-stopped
+    # A dashboard-managed tunnel: its public hostnames are set in Cloudflare
+    # (gads.frese.ai -> http://streamlit:8003, api.gads.frese.ai -> http://backend:8001).
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?}
+    depends_on:
+      - streamlit
+
+volumes:
+  pgdata:
+  workspaces:
+  research:

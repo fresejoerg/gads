@@ -170,10 +170,14 @@ async def catch_exceptions_middleware(request, call_next):
         return await call_next(request)
     except Exception as e:
         import traceback
-        with open("crash_debug.log", "a") as f:
-            f.write(f"\n\n--- CRASH AT {datetime.now()} ---\n")
-            f.write(f"URL: {request.url}\n")
-            f.write(traceback.format_exc())
+        try:
+            with open("crash_debug.log", "a") as f:
+                f.write(f"\n\n--- CRASH AT {datetime.now()} ---\n")
+                f.write(f"URL: {request.url}\n")
+                f.write(traceback.format_exc())
+        except OSError:
+            # Read-only app dir (the hosted image): the container log has it instead.
+            print(f"--- CRASH AT {datetime.now()} --- URL: {request.url}\n{traceback.format_exc()}", flush=True)
         raise e
 
 registry = KnowledgeRegistry("src/gads/knowledge/recipes")

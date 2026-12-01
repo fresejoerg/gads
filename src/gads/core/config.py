@@ -159,6 +159,15 @@ def cf_access_team_domain() -> str:
     return v.removeprefix("https://").removeprefix("http://")
 
 
+def cf_access_certs_url() -> str:
+    """Where the Access signing keys are fetched. Always the team domain in production;
+    GADS_CF_ACCESS_CERTS_URL exists only for the local test harness (deploy/hosted/
+    local_test.py), which signs tokens with its own key. Issuer and audience checks are
+    unchanged by it."""
+    return ((os.getenv("GADS_CF_ACCESS_CERTS_URL") or "").strip()
+            or f"https://{cf_access_team_domain()}/cdn-cgi/access/certs")
+
+
 def cf_access_audiences() -> list:
     """AUD tag(s) of the Access application(s) in front of GADS. A token for any other
     application on the same team is refused."""

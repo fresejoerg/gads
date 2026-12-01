@@ -1,0 +1,29 @@
+# Stand-in for Cloudflare Access in the local test (compose.local-test.yaml). Serves the
+# test signing-key set and adds the test token to every request, as Access does. It replaces
+# any client-sent header of the same name, like Cloudflare.
+{
+	auto_https off
+	admin off
+}
+
+:9000 {
+	handle /cdn-cgi/access/certs {
+		root * /srv
+		rewrite * /jwks.json
+		file_server
+	}
+}
+
+# The UI (gads.frese.ai stand-in)
+:8103 {
+	reverse_proxy streamlit:8003 {
+		header_up Cf-Access-Jwt-Assertion {$GADS_TEST_JWT}
+	}
+}
+
+# The API (api.gads.frese.ai stand-in): dashboard iframe and downloads
+:8101 {
+	reverse_proxy backend:8001 {
+		header_up Cf-Access-Jwt-Assertion {$GADS_TEST_JWT}
+	}
+}

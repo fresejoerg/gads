@@ -1,0 +1,33 @@
+# Local test of the hosted stack (see local_test.py). Layer on top of compose.yaml:
+#   docker compose -f deploy/hosted/compose.yaml -f deploy/hosted/compose.local-test.yaml \
+#       --env-file deploy/hosted/local-test/local-test.env up -d --build
+# Differences from production: fake-access stands in for Cloudflare Access (same header,
+# verified the same way), model calls go to the LOCAL proxy, cloudflared does not start,
+# and the UI/API are published on 127.0.0.1:8103 / :8101.
+
+services:
+  backend:
+    environment:
+      GADS_CF_ACCESS_CERTS_URL: http://fake-access:9000/cdn-cgi/access/certs
+      LITELLM_BASE_URL: http://host.docker.internal:4000/v1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  streamlit:
+    environment:
+      GADS_BACKEND_PUBLIC_URL: http://localhost:8101
+
+  cloudflared:
+    profiles: ["cloudflare"]   # never started locally
+
+  fake-access:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      GADS_TEST_JWT: ${GADS_TEST_JWT:?}
+    volumes:
+      - ./Caddyfile.local-test:/etc/caddy/Caddyfile:ro
+      - ./local-test/jwks.json:/srv/jwks.json:ro
+    ports:
+      - "127.0.0.1:8101:8101"
+      - "127.0.0.1:8103:8103"

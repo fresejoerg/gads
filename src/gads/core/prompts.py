@@ -5,7 +5,10 @@ from typing import Dict, List, Any, Optional
 from filelock import FileLock
 
 PROMPTS_DATA_DIR = "gads_data/prompts"
-os.makedirs(PROMPTS_DATA_DIR, exist_ok=True)
+try:
+    os.makedirs(PROMPTS_DATA_DIR, exist_ok=True)
+except OSError:
+    pass  # read-only app dir (the hosted image): overrides are not used there anyway
 
 # Factory Defaults (Extracted from code files)
 FACTORY_DEFAULTS = {
