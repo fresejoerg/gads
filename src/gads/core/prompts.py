@@ -407,10 +407,14 @@ class PromptRegistry:
         return os.path.join(self.data_dir, f"{agent_name}.md")
 
     def load_all(self):
-        """Loads all overrides from disk, falling back to factory defaults."""
+        """Loads all overrides from disk, falling back to factory defaults. Hosted: factory
+        defaults only. Overrides are per-container files that would diverge from git and
+        vanish on redeploy (032 §9); the write routes are refused there too."""
+        from gads.core import config
+        hosted = config.deployment() == "hosted"
         for agent in FACTORY_DEFAULTS.keys():
             path = self._get_path(agent)
-            if os.path.exists(path):
+            if not hosted and os.path.exists(path):
                 with open(path, "r") as f:
                     self.cache[agent] = f.read()
                 self.overrides[agent] = True

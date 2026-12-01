@@ -100,8 +100,14 @@ def header_image() -> str:
 
 
 def otel_endpoint() -> str:
-    """OTLP traces endpoint. Empty means tracing is off (spans are created but not exported)."""
-    return (os.getenv("GADS_OTEL_ENDPOINT") or "").strip()
+    """OTLP traces endpoint. Empty means tracing is off (spans are created but not exported).
+    Hosted: off unless GADS_HOSTED_TRACING=true as well. Traces carry prompts, and prompts
+    carry data profiles, so a .env copied from the local stack must not start exporting
+    testers' prompts (032 §2: hosted v1 runs without tracing)."""
+    ep = (os.getenv("GADS_OTEL_ENDPOINT") or "").strip()
+    if ep and deployment() == "hosted" and (os.getenv("GADS_HOSTED_TRACING") or "").strip().lower() != "true":
+        return ""
+    return ep
 
 
 def mlflow_url() -> str:

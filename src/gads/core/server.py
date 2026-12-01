@@ -92,6 +92,23 @@ def require_model_keys(owner: Caller) -> None:
         raise HTTPException(status_code=400, detail="Add a model key first (PUT /me/keys/{provider})")
 
 
+async def require_home_model(owner: Caller, always_local: bool = False) -> None:
+    """Hosted: refuse a launch that needs local_model while LM Studio at home is unreachable
+    (032 §8). Otherwise the run would wait out the ejection guard and then halt. Applies when
+    the owner's routing mode puts work on local_model (local, hybrid), or `always_local`
+    (the admin's follow-up lane always codes on local_model). Local deployments never block."""
+    if config.deployment() != "hosted":
+        return
+    if not always_local and effective_settings(owner.settings, role=owner.role).get(
+            "routing_mode") not in ("local", "hybrid"):
+        return
+    from gads.core.registry import home_model_online
+    if not await asyncio.to_thread(home_model_online):
+        raise HTTPException(status_code=503, detail="Home model offline: local_model (LM Studio at "
+                            "home, over the tunnel) is not reachable. Use a cloud routing mode, "
+                            "or start it and try again.")
+
+
 def run_settings_for(project_id: uuid.UUID) -> Dict[str, Any]:
     """The frozen settings snapshot a run of this project uses: owner's settings over the
     global /config layer (registry.effective_settings), resolved once at launch (HOSTED-1)."""
@@ -118,7 +135,8 @@ async def run_agent_workflow_wrapper(project_id: uuid.UUID, objective: str, inst
             with Session(engine) as session:
                 _mark_workflow_failed(session, project_id, f"Could not bind the sandbox backend: {e}")
             return
-        with run_settings_scope(settings), credentials_scope(creds):
+        with run_settings_scope(settings, owner_id=tenancy.owner_of_project(project_id).id), \
+                credentials_scope(creds):
             await run_agent_workflow(project_id, objective, instruction_id)
     finally:
         if project_id in ACTIVE_WORKFLOWS:
@@ -750,7 +768,9 @@ async def create_followup(project_id: uuid.UUID, req: FollowUpRequest,
     objective = (req.objective or "").strip()
     if not objective:
         raise HTTPException(status_code=400, detail="objective is required")
-    require_model_keys(tenancy.owner_of_project(project_id))
+    _fu_owner = tenancy.owner_of_project(project_id)
+    require_model_keys(_fu_owner)
+    await require_home_model(_fu_owner, always_local=_fu_owner.is_admin)
 
     workspace_dir = f"{WORKSPACE_ROOT}/{project_id}"
     with Session(engine) as session:
@@ -3637,6 +3657,7 @@ class SpecLaunchRequest(BaseModel):
 @app.post("/projects/from-spec", response_model=ProjectResponse)
 async def launch_from_spec(req: SpecLaunchRequest, background_tasks: BackgroundTasks,
                            caller: Caller = Depends(current_user)):
+    await require_home_model(caller)  # from-spec is admin-only: the caller owns the new project
     specs_dir = Path("specs").resolve()
     target = (specs_dir / req.filename).resolve()
     if not target.is_relative_to(specs_dir) or target.suffix != ".md":
@@ -3872,6 +3893,7 @@ async def create_project(req: ProjectCreateRequest, background_tasks: Background
             except ValueError:
                 pass
         require_model_keys(_owner)
+        await require_home_model(_owner)
     with Session(engine) as session:
         if req.existing_project_id:
             try:

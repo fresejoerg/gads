@@ -299,13 +299,33 @@ def effective_settings(user_settings: Optional[Dict[str, Any]] = None, role: str
 
 
 @contextmanager
-def run_settings_scope(settings: Dict[str, Any]):
-    """Run the enclosed code (and every task/thread it spawns) with this settings snapshot."""
+def run_settings_scope(settings: Dict[str, Any], owner_id: Optional[str] = None):
+    """Run the enclosed code (and every task/thread it spawns) with this settings snapshot.
+    `owner_id` is the project owner's user id: per-user state (the hosted error ledger)
+    is scoped by it. None = unknown (scratch sessions, scripts)."""
     token = _run_settings.set(dict(settings))
+    otoken = _run_owner.set(str(owner_id) if owner_id else None)
     try:
         yield
     finally:
+        _run_owner.reset(otoken)
         _run_settings.reset(token)
+
+
+_run_owner: ContextVar[Optional[str]] = ContextVar("gads_run_owner", default=None)
+
+
+def current_run_owner() -> Optional[str]:
+    """The user id that owns the running project, or None outside an owned run."""
+    return _run_owner.get()
+
+
+def home_model_online(timeout: float = 2.0) -> bool:
+    """LM Studio at home serves exactly one chat model (the target of local_model). Hosted,
+    it is reached over Tailscale and is off whenever the admin's machine is; a launch that
+    needs it is refused instead of waiting out a dead host (032 §8)."""
+    loaded = loaded_local_models(timeout=timeout)
+    return bool(loaded) and len(loaded) == 1
 
 
 def current_run_settings() -> Optional[Dict[str, Any]]:

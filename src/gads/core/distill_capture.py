@@ -53,7 +53,14 @@ CAPTURE_DIR = os.environ.get("GADS_DISTILL_CAPTURE_DIR", "research/finetune/capt
 
 
 def enabled() -> bool:
-    return os.environ.get("GADS_DISTILL_CAPTURE", "true").lower() != "false"
+    """On by default locally. Hosted: off unless GADS_DISTILL_CAPTURE=true is set explicitly,
+    because every captured prompt carries a tester's data profile (032 §0, research
+    separation)."""
+    v = (os.environ.get("GADS_DISTILL_CAPTURE") or "").strip().lower()
+    from gads.core import config
+    if config.deployment() == "hosted":
+        return v == "true"
+    return v != "false"
 
 
 def code_sha(code: Optional[str]) -> str:

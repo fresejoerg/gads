@@ -366,6 +366,21 @@ def check_policy(caller: Optional[Caller], policy: Optional[str], path_params: D
     raise HTTPException(status_code=403, detail=f"Unknown policy {policy!r}")
 
 
+# Writes to git-sourced files (knowledge, prompt overrides, the spec library). Hosted, git is
+# the only source of truth, so these are refused for EVERYONE, the admin included: edit
+# locally, commit, push, redeploy (032 §9). A file written in the container would silently
+# diverge from git and vanish on the next deploy.
+HOSTED_READ_ONLY_ROUTES = {
+    ("POST", "/recipes/{filename}"),
+    ("POST", "/knowledge/{item_type}/{filename}/reset"),
+    ("POST", "/native/{filename}"),
+    ("POST", "/skills/{filename}"),
+    ("POST", "/prompts/{agent_name}"),
+    ("DELETE", "/prompts/{agent_name}"),
+    ("POST", "/specs/{filename}"),
+}
+
+
 def enforce_route_policy(conn: HTTPConnection) -> None:
     """App-wide dependency: resolve the caller and apply the route's policy (default deny)."""
     route = conn.scope.get("route")
@@ -374,3 +389,6 @@ def enforce_route_policy(conn: HTTPConnection) -> None:
     policy = next((ROUTE_POLICY.get(k) for k in keys if k[0] == method), None)
     caller = None if policy == PUBLIC else current_user(conn)
     check_policy(caller, policy, dict(conn.path_params or {}))
+    if config.deployment() == "hosted" and any(k in HOSTED_READ_ONLY_ROUTES for k in keys if k[0] == method):
+        raise HTTPException(status_code=403, detail="Knowledge, prompts and specs are read-only on "
+                            "a hosted deployment: edit locally, commit and redeploy")

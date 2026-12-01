@@ -25,6 +25,43 @@ from collections import Counter
 from typing import Optional
 
 LEDGER_PATH = os.environ.get("GADS_ERROR_LEDGER", "research/error_ledger.jsonl")
+# Curated, read-only prior shipped with the code (scripts/export_error_priors.py builds it
+# from the research ledger). It is all a hosted run reads besides its owner's own events.
+SEED_PATH = os.path.join(os.path.dirname(__file__), "..", "knowledge", "error_priors.jsonl")
+
+
+def _hosted() -> bool:
+    from gads.core import config
+    return config.deployment() == "hosted"
+
+
+def _user_path(owner_id: str) -> str:
+    """Hosted per-user ledger, next to GADS_ERROR_LEDGER (a volume on the VM)."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", str(owner_id))
+    return os.path.join(os.path.dirname(LEDGER_PATH) or ".", "error_ledger_users", f"{safe}.jsonl")
+
+
+def _owner() -> Optional[str]:
+    from gads.core.registry import current_run_owner
+    return current_run_owner()
+
+
+def _write_path() -> Optional[str]:
+    """Local: the one research ledger. Hosted: the run owner's own file; nothing outside an
+    owned run. The pitfalls prior feeds past error TEXT into later prompts, so a shared
+    hosted ledger would put one tester's data values into another tester's prompts
+    (032 §10)."""
+    if not _hosted():
+        return LEDGER_PATH
+    owner = _owner()
+    return _user_path(owner) if owner else None
+
+
+def _read_paths() -> list:
+    if not _hosted():
+        return [LEDGER_PATH]
+    owner = _owner()
+    return [SEED_PATH] + ([_user_path(owner)] if owner else [])
 
 # Error classes that are NOT recipe-structural (infra / transport / resource / workflow),
 # so they must not pollute the pitfalls prior or the hardening signal.
@@ -104,11 +141,14 @@ def node_slug(task_description: Optional[str]) -> str:
 
 
 def _append(event: dict) -> None:
+    path = _write_path()
+    if not path:
+        return
     try:
-        d = os.path.dirname(LEDGER_PATH)
+        d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
-        with open(LEDGER_PATH, "a") as f:
+        with open(path, "a") as f:
             f.write(json.dumps(event) + "\n")
     except Exception:
         pass  # best-effort; never break a task on a logging failure
@@ -142,22 +182,23 @@ def record_resolution(recipe_id, recipe_version, task_description, model_str=Non
     })
 
 
-def _load() -> list:
+def _load(paths: Optional[list] = None) -> list:
     events = []
-    if not os.path.exists(LEDGER_PATH):
-        return events
-    try:
-        with open(LEDGER_PATH) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    for path in (paths if paths is not None else _read_paths()):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        events.append(json.loads(line))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
     return events
 
 
@@ -176,7 +217,7 @@ def common_pitfalls(recipe_id, task_description, top_n: int = 3, min_count: int 
             r = e.get("reason")
             if any(p in (r or "").lower() for p in _NON_EXECUTING_REASON_PATTERNS):
                 continue
-            reasons[r] += 1
+            reasons[r] += int(e.get("count") or 1)  # seed rows carry a count
             samples.setdefault(r, e.get("message", ""))
             if e.get("fix") and r not in fixes:
                 fixes[r] = e["fix"]
