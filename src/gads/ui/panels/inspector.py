@@ -10,7 +10,7 @@ from datetime import datetime
 import streamlit as st
 
 from gads.core import config
-from gads.ui.api import (BACKEND_URL, api_get, api_get_long, api_post, api_post_long, api_upload,
+from gads.ui.api import (PUBLIC_BACKEND_URL, api_get, api_get_long, api_post, api_post_long, api_upload,
                          project_details, workspace_files)
 
 
@@ -74,7 +74,7 @@ def _files() -> None:
     if not files:
         st.caption("No files yet.")
     for f in files:
-        url = f"{BACKEND_URL}/projects/{pid}/files/{f}"
+        url = f"{PUBLIC_BACKEND_URL}/projects/{pid}/files/{f}"
         sch = schemas.get(f)
         if sch:
             rc = sch.get("row_count")

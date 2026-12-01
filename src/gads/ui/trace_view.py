@@ -25,7 +25,8 @@ from typing import Any, Dict, List, Optional
 import httpx
 import streamlit as st
 
-BACKEND_URL = os.getenv("GADS_BACKEND_URL", "http://127.0.0.1:8001")
+# Server-side calls and the caller identity go through ui/api.py (token forwarding, cache keys).
+from gads.ui.api import BACKEND_URL, caller_key, client as _client  # noqa: E402
 
 # Shared tokens (status palette, icons, badge) live in ui/theme.py so the Workspace and
 # this view read as one system. Text never gets a fixed colour; see theme.py.
@@ -43,7 +44,7 @@ _SOURCE_LABEL = {"postgres": "Postgres", "mlflow": "MLflow", "eval": "Eval", "ca
 # ----------------------------------------------------------------------------- data
 def _get(path: str, params: Optional[dict] = None, timeout: float = 60.0):
     try:
-        with httpx.Client(timeout=timeout) as c:
+        with _client(timeout) as c:
             r = c.get(f"{BACKEND_URL}{path}", params=params)
             if r.status_code >= 400:
                 return None, f"{r.status_code}: {r.text[:300]}"
@@ -52,18 +53,19 @@ def _get(path: str, params: Optional[dict] = None, timeout: float = 60.0):
         return None, str(e)
 
 
+# Every cached fetch takes `who` (api.caller_key): st.cache_data is shared by all sessions.
 @st.cache_data(ttl=30, show_spinner=False)
-def _fetch_trace(project_id: str, nonce: int):
+def _fetch_trace(project_id: str, nonce: int, who: str):
     return _get(f"/projects/{project_id}/trace", {"fresh": "true" if nonce else "false"})
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _fetch_call(project_id: str, span_id: str):
+def _fetch_call(project_id: str, span_id: str, who: str):
     return _get(f"/projects/{project_id}/trace/calls/{span_id}")
 
 
 @st.cache_data(ttl=20, show_spinner=False)
-def _fetch_projects():
+def _fetch_projects(who: str):
     data, _ = _get("/projects", timeout=20.0)
     return data or []
 
@@ -150,7 +152,7 @@ _LEGEND = [(GOOD, "completed first try"), (WARN, "completed after retries / by f
 # ----------------------------------------------------------------------------- page
 def render_trace_view(current_project_id: Optional[str]) -> None:
     st.markdown("### Run trace")
-    projects = _fetch_projects()
+    projects = _fetch_projects(caller_key())
     if not projects:
         st.info("No runs yet, or the backend is unreachable.")
         return
@@ -160,7 +162,7 @@ def render_trace_view(current_project_id: Optional[str]) -> None:
     nonce_key = f"trace_nonce_{pid}"
 
     with st.spinner("Assembling trace from Postgres, MLflow and the scorecard…"):
-        data, err = _fetch_trace(pid, st.session_state.get(nonce_key, 0))
+        data, err = _fetch_trace(pid, st.session_state.get(nonce_key, 0), caller_key())
     if err or not data:
         st.error(f"Could not load the trace: {err}")
         return
@@ -796,7 +798,7 @@ def _calls_tab(data: Dict[str, Any], pid: str) -> None:
 
 def _call_body(pid: str, span_id: str, inline: bool = False) -> None:
     with st.spinner("Loading prompt and response from MLflow…"):
-        body, err = _fetch_call(pid, span_id)
+        body, err = _fetch_call(pid, span_id, caller_key())
     if err or not body:
         st.error(f"Could not load the call: {err}")
         return

@@ -5,7 +5,9 @@ Three pieces:
 1. Identity. `current_user(conn)` resolves the caller per `GADS_AUTH` (core/config.py):
    `single_user` makes every request the admin (the local research setup, unchanged);
    `dev_header` trusts `X-GADS-User: <email>` for local multi-user tests. Hosted deployments
-   refuse both (config.auth_mode); Cloudflare Access JWT verification is phase 4.
+   refuse both (config.auth_mode) and use `cf_access`: the Cloudflare Access JWT in
+   `Cf-Access-Jwt-Assertion` is verified here (signature against the team's keys, audience,
+   issuer, expiry), never a bare email header. Streamlit forwards the same token (ui/api.py).
 
 2. Route policy, DEFAULT DENY. Every route is listed in ROUTE_POLICY. `enforce_route_policy`
    runs as an app-wide dependency: a route missing from the table is refused (403), and
@@ -83,6 +85,63 @@ def _cached_admin() -> Caller:
     return caller
 
 
+# ——— Cloudflare Access (GADS_AUTH=cf_access) ——————————————————————————————————————————
+
+CF_ACCESS_HEADER = "cf-access-jwt-assertion"
+_JWKS_CLIENT: Any = None
+_USER_CACHE: Dict[str, Any] = {}
+
+
+def _jwks_client():
+    """The team's signing keys, fetched once and cached by PyJWKClient (Cloudflare rotates
+    them every few weeks; an unknown key id triggers a refetch)."""
+    global _JWKS_CLIENT
+    if _JWKS_CLIENT is None:
+        import jwt
+        _JWKS_CLIENT = jwt.PyJWKClient(
+            f"https://{config.cf_access_team_domain()}/cdn-cgi/access/certs",
+            cache_keys=True, lifespan=3600, timeout=10)
+    return _JWKS_CLIENT
+
+
+def verify_cf_access(token: str) -> str:
+    """The verified email of a Cloudflare Access token, or 401.
+
+    Checks the RS256 signature against the team's keys, `aud` against GADS_CF_ACCESS_AUD,
+    `iss` against the team domain, and `exp`/`iat`. A service token (no `email` claim) is
+    refused: every GADS caller is a person on the allow-list."""
+    import jwt
+    if not token:
+        raise HTTPException(status_code=401, detail="Cloudflare Access token required")
+    try:
+        key = _jwks_client().get_signing_key_from_jwt(token).key
+        claims = jwt.decode(
+            token, key, algorithms=["RS256"],
+            audience=config.cf_access_audiences(),
+            issuer=f"https://{config.cf_access_team_domain()}",
+            options={"require": ["exp", "iat", "aud", "iss"]},
+            leeway=30,
+        )
+    except Exception as e:  # any failure is the same answer; the reason goes to the log only
+        print(f"  [Tenancy] Cloudflare Access token refused: {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(status_code=401, detail="Invalid Cloudflare Access token")
+    email = str(claims.get("email") or "").strip().lower()
+    if "@" not in email:
+        raise HTTPException(status_code=401, detail="Cloudflare Access token carries no user email")
+    return email
+
+
+def _cached_user(email: str) -> Caller:
+    """get_or_create_user with a few seconds of memory: the UI polls about once a second."""
+    import time
+    hit = _USER_CACHE.get(email)
+    if hit is not None and time.monotonic() - hit[1] < 5.0:
+        return hit[0]
+    caller = get_or_create_user(email)
+    _USER_CACHE[email] = (caller, time.monotonic())
+    return caller
+
+
 def current_user(conn: HTTPConnection) -> Caller:
     """Resolve the caller of an HTTP request or websocket. Raises 401 when unidentified."""
     cached = getattr(conn.state, "gads_caller", None)
@@ -96,6 +155,8 @@ def current_user(conn: HTTPConnection) -> Caller:
         if not email or "@" not in email:
             raise HTTPException(status_code=401, detail="X-GADS-User header required (GADS_AUTH=dev_header)")
         caller = get_or_create_user(email)
+    elif mode == "cf_access":
+        caller = _cached_user(verify_cf_access(conn.headers.get(CF_ACCESS_HEADER) or ""))
     else:  # pragma: no cover - config.auth_mode validates
         raise HTTPException(status_code=500, detail=f"unsupported GADS_AUTH {mode!r}")
     conn.state.gads_caller = caller

@@ -12,7 +12,7 @@ from datetime import datetime
 import streamlit as st
 from streamlit_ace import st_ace
 
-from gads.ui.api import BACKEND_URL, api_get, api_post, project_details, workspace_entries, workspace_files
+from gads.ui.api import PUBLIC_BACKEND_URL, api_get, api_post, project_details, workspace_entries, workspace_files
 from gads.ui.theme import STATUS_ICON, chip, elapsed
 
 ORCHESTRATOR_ROLES = {"System", "DataAnalyzer", "SpecDrafter", "Router", "Planner", "PlanCritique",
@@ -509,7 +509,7 @@ def _report(pid: str) -> None:
     if not entry:
         st.caption("No dashboard yet: it is written when the run reaches reporting.")
         return
-    url = f"{BACKEND_URL}/projects/{pid}/files/{DASHBOARD}"
+    url = f"{PUBLIC_BACKEND_URL}/projects/{pid}/files/{DASHBOARD}"
     with st.container(horizontal=True, vertical_alignment="center"):
         st.caption(f"{DASHBOARD} · {entry['size_mb']:.1f} MB", width="stretch")
         height = st.select_slider("Height", options=[600, 800, 1000, 1400], value=st.session_state.get("report_h", 1000),

@@ -130,7 +130,12 @@ config.auth_mode()
 
 # Every route passes the tenancy policy (core/tenancy.py, default deny): identity per GADS_AUTH,
 # then public / read / admin / owner / self per tenancy.ROUTE_POLICY.
-app = FastAPI(title="GADS Core API", dependencies=[Depends(tenancy.enforce_route_policy)])
+# /docs, /redoc and /openapi.json are FastAPI's own routes and bypass the route policy,
+# so a hosted deployment does not serve them (config.api_docs_enabled).
+_docs = config.api_docs_enabled()
+app = FastAPI(title="GADS Core API", dependencies=[Depends(tenancy.enforce_route_policy)],
+              docs_url="/docs" if _docs else None, redoc_url="/redoc" if _docs else None,
+              openapi_url="/openapi.json" if _docs else None)
 
 # The Knowledge Studio SPA is served from its own origin (Vite dev server on :5173,
 # or a static bundle). Allow local origins so it can call the Knowledge API directly.

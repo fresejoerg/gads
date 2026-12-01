@@ -120,9 +120,8 @@ def mlflow_url() -> str:
     return ep.rstrip("/")
 
 
-AUTH_MODES = ("single_user", "dev_header")
-# Modes that do NOT verify who is calling. Never acceptable on a hosted deployment; Cloudflare
-# Access JWT verification (032 §3) arrives as its own mode in phase 4.
+AUTH_MODES = ("single_user", "dev_header", "cf_access")
+# Modes that do NOT verify who is calling. Never acceptable on a hosted deployment.
 _UNVERIFIED_AUTH_MODES = ("single_user", "dev_header")
 
 
@@ -131,6 +130,8 @@ def auth_mode() -> str:
 
     single_user — every request is the admin (the local research setup; nothing changes).
     dev_header  — trusts an `X-GADS-User: <email>` header. For local multi-user tests only.
+    cf_access   — verifies the Cloudflare Access JWT in `Cf-Access-Jwt-Assertion` (032 §3).
+                  Needs GADS_CF_ACCESS_TEAM_DOMAIN and GADS_CF_ACCESS_AUD.
     """
     value = (os.getenv("GADS_AUTH") or "single_user").strip().lower()
     if value not in AUTH_MODES:
@@ -138,7 +139,30 @@ def auth_mode() -> str:
     if deployment() == "hosted" and value in _UNVERIFIED_AUTH_MODES:
         raise ValueError(f"GADS_AUTH={value!r} does not verify identity and is refused when "
                          "GADS_DEPLOYMENT=hosted")
+    if value == "cf_access" and not (cf_access_team_domain() and cf_access_audiences()):
+        raise ValueError("GADS_AUTH=cf_access needs GADS_CF_ACCESS_TEAM_DOMAIN "
+                         "(e.g. frese.cloudflareaccess.com) and GADS_CF_ACCESS_AUD (the Access "
+                         "application's AUD tag; comma-separated for several)")
     return value
+
+
+def cf_access_team_domain() -> str:
+    """Cloudflare Zero Trust team domain, e.g. `frese.cloudflareaccess.com` (scheme optional).
+    It is the JWT issuer and serves the signing keys at /cdn-cgi/access/certs."""
+    v = (os.getenv("GADS_CF_ACCESS_TEAM_DOMAIN") or "").strip().rstrip("/")
+    return v.removeprefix("https://").removeprefix("http://")
+
+
+def cf_access_audiences() -> list:
+    """AUD tag(s) of the Access application(s) in front of GADS. A token for any other
+    application on the same team is refused."""
+    return [a.strip() for a in (os.getenv("GADS_CF_ACCESS_AUD") or "").split(",") if a.strip()]
+
+
+def api_docs_enabled() -> bool:
+    """FastAPI's /docs, /redoc and /openapi.json bypass the route policy (they are FastAPI's
+    own routes), so they exist only on a local deployment."""
+    return deployment() != "hosted"
 
 
 def admin_email() -> str:

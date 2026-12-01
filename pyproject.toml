@@ -41,4 +41,5 @@ dependencies = [
     "python-multipart>=0.0.28",
     "cryptography>=48.0.0",
     "modal>=1.6.4",
+    "pyjwt>=2.12",
 ]

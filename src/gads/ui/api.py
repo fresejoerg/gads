@@ -1,15 +1,63 @@
-"""Backend HTTP helpers for the Streamlit UI (the UI never reads the workspace directly)."""
+"""Backend HTTP helpers for the Streamlit UI (the UI never reads the workspace directly).
+
+Identity (GADS_AUTH=cf_access, 032 §3): Cloudflare Access puts the user's signed JWT in
+`Cf-Access-Jwt-Assertion` on every request that reaches Streamlit. Every backend call
+forwards it, and the backend verifies it (core/tenancy.py); the UI never decides who
+someone is. Locally there is no such header and nothing is sent.
+
+Caches: st.cache_data is shared by every session of the process, so a cached backend
+response must be keyed by the caller (`caller_key()`), or one user is served another's.
+"""
+import hashlib
 import os
 
 import httpx
 
+# Server-side calls (this process → backend): inside the hosted compose network.
 BACKEND_URL = os.getenv("GADS_BACKEND_URL", "http://127.0.0.1:8001")
+# Links the BROWSER opens (dashboard iframe, downloads): the public API hostname when hosted
+# (https://api.gads.frese.ai, behind the same Access application). Locally the same URL.
+PUBLIC_BACKEND_URL = os.getenv("GADS_BACKEND_PUBLIC_URL", BACKEND_URL)
+CF_ACCESS_HEADER = "Cf-Access-Jwt-Assertion"
+
+
+def forwarded_auth(headers) -> dict:
+    """The identity header to forward, from the incoming request's headers (any mapping)."""
+    want = CF_ACCESS_HEADER.lower()
+    for k, v in (dict(headers or {})).items():
+        if str(k).lower() == want and v:
+            return {CF_ACCESS_HEADER: v}
+    return {}
+
+
+def _request_headers():
+    try:
+        import streamlit as st
+        return st.context.headers
+    except Exception:  # outside a Streamlit session (tests, scripts)
+        return {}
+
+
+def auth_headers() -> dict:
+    return forwarded_auth(_request_headers())
+
+
+def caller_key(headers=None) -> str:
+    """A cache-key component per caller: a hash of the forwarded token (never the token
+    itself, never a claim read without verification). 'local' when there is none."""
+    tok = forwarded_auth(_request_headers() if headers is None else headers).get(CF_ACCESS_HEADER)
+    return hashlib.sha256(tok.encode()).hexdigest()[:16] if tok else "local"
+
+
+def client(timeout: float) -> httpx.Client:
+    """An httpx client that carries the caller's identity to the backend."""
+    return httpx.Client(timeout=timeout, headers=auth_headers())
 
 
 def api_get(path):
     try:
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.get(f"{BACKEND_URL}{path}")
+        with client(10.0) as c:
+            resp = c.get(f"{BACKEND_URL}{path}")
             return resp.json()
     except Exception as e:
         print(f"  [API] GET {path} failed: {e}")
@@ -17,8 +65,8 @@ def api_get(path):
 
 def api_post(path, json_data=None):
     try:
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(f"{BACKEND_URL}{path}", json=json_data)
+        with client(10.0) as c:
+            resp = c.post(f"{BACKEND_URL}{path}", json=json_data)
             resp.raise_for_status()
             return resp.json()
     except Exception as e:
@@ -28,8 +76,8 @@ def api_post(path, json_data=None):
 def api_get_long(path, timeout=60.0):
     """GET for endpoints that run sandbox code (kernel probes) — the 10s default is too tight."""
     try:
-        with httpx.Client(timeout=timeout) as client:
-            return client.get(f"{BACKEND_URL}{path}").json()
+        with client(timeout) as c:
+            return c.get(f"{BACKEND_URL}{path}").json()
     except Exception as e:
         print(f"  [API] GET(long) {path} failed: {e}")
         return None
@@ -37,8 +85,8 @@ def api_get_long(path, timeout=60.0):
 def api_post_long(path, json_data=None, timeout=900.0):
     """POST for long operations — rehydration replays a run's code and can take minutes."""
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(f"{BACKEND_URL}{path}", json=json_data)
+        with client(timeout) as c:
+            resp = c.post(f"{BACKEND_URL}{path}", json=json_data)
             resp.raise_for_status()
             return resp.json()
     except Exception as e:
@@ -48,8 +96,8 @@ def api_post_long(path, json_data=None, timeout=900.0):
 def api_upload(path, filename, data: bytes, timeout=300.0):
     """Multipart upload (POST /projects/{id}/datasets). Returns (json, error_detail)."""
     try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(f"{BACKEND_URL}{path}", files={"file": (filename, data)})
+        with client(timeout) as c:
+            resp = c.post(f"{BACKEND_URL}{path}", files={"file": (filename, data)})
             if resp.status_code >= 400:
                 try:
                     return None, resp.json().get("detail", resp.text)
@@ -66,8 +114,8 @@ def workspace_files(project_id):
 
 def api_delete(path):
     try:
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.delete(f"{BACKEND_URL}{path}")
+        with client(10.0) as c:
+            resp = c.delete(f"{BACKEND_URL}{path}")
             return resp.json()
     except Exception:
         return None
@@ -81,7 +129,7 @@ def workspace_entries(project_id):
 
 def project_details(project_id):
     """GET /projects/{id}, shared by the polling fragments (one fetch per ~1.5 s, not one each)."""
-    return _project_details_cached(str(project_id))
+    return _project_details_cached(str(project_id), caller_key())
 
 
 def _cached(fn):
@@ -90,5 +138,6 @@ def _cached(fn):
 
 
 @_cached
-def _project_details_cached(project_id):
+def _project_details_cached(project_id, who):
+    """`who` (caller_key) keys the shared cache per user; the request itself carries the token."""
     return api_get(f"/projects/{project_id}")
