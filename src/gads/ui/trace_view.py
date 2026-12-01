@@ -27,19 +27,12 @@ import streamlit as st
 
 BACKEND_URL = os.getenv("GADS_BACKEND_URL", "http://127.0.0.1:8001")
 
-# Status palette (fixed, never reused for series); always paired with an icon + label.
-GOOD, WARN, CRIT, INFO, MUTED = "#0ca30c", "#fab219", "#d03b3b", "#2a78d6", "#9a9a96"
-INK = "#6b6b68"     # neutral MARK colour (badges, call ticks): mid-grey, visible on light and dark
-# Text never gets a fixed colour: Streamlit follows the browser's light/dark theme, and a
-# hard-coded dark grey vanishes on the dark background. Secondary text inherits the theme's
-# colour and is dimmed with opacity instead.
-DIM = "opacity:0.72"
+# Shared tokens (status palette, icons, badge) live in ui/theme.py so the Workspace and
+# this view read as one system. Text never gets a fixed colour; see theme.py.
+from gads.ui.theme import CRIT, DIM, GOOD, INFO, INK, MUTED, WARN  # noqa: E402,F401
+from gads.ui.theme import STATUS_ICON as _STATUS_ICON  # noqa: E402
+from gads.ui.theme import badge as _badge  # noqa: E402
 
-# Streamlit material icons (font-backed, so they render where emoji fonts are missing),
-# coloured with the status palette and always followed by a text label.
-_STATUS_ICON = {"completed": ":green[:material/check_circle:]", "failed": ":red[:material/cancel:]",
-                "running": ":blue[:material/pending:]", "pending": ":gray[:material/schedule:]",
-                "bypassed": ":gray[:material/redo:]", "cancelled": ":gray[:material/block:]"}
 _CHECK_ICON = {"pass": "✓", "fail": "✗", "not_evaluable": "–"}
 _SEV_ICON = {"critical": ":red[:material/error:] :red[**CRITICAL**]",
              "warning": ":orange[:material/warning:] :orange[**WARNING**]",
@@ -121,12 +114,6 @@ def _md(text: Any) -> str:
     return out
 
 
-def _badge(text: str, color: str) -> str:
-    return (f"<span style='display:inline-block;padding:2px 10px;margin-right:6px;border-radius:3px;"
-            f"font-size:0.78rem;font-weight:600;letter-spacing:0.03em;color:#fff;background:{color}'>"
-            f"{text}</span>")
-
-
 def _never_ran(s: Dict[str, Any]) -> bool:
     return s["status"] == "failed" and not s.get("generations_count") and "never ran" in (s.get("error") or "")
 
@@ -162,7 +149,7 @@ _LEGEND = [(GOOD, "completed first try"), (WARN, "completed after retries / by f
 
 # ----------------------------------------------------------------------------- page
 def render_trace_view(current_project_id: Optional[str]) -> None:
-    st.markdown("### RUN TRACE")
+    st.markdown("### Run trace")
     projects = _fetch_projects()
     if not projects:
         st.info("No runs yet, or the backend is unreachable.")

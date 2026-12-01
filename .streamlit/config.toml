@@ -1,0 +1,54 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+# Serves src/gads/ui/static/ at app/static/ (the locally hosted Inter font).
+enableStaticServing = true
+
+# --- GADS design tokens (UI redesign 2026-11) -------------------------------
+# Type scale and colours live here, not in injected CSS. Both light and dark
+# palettes are defined, so the app follows the browser / Settings theme.
+[theme]
+font = "Inter, sans-serif"
+codeFont = "monospace"                 # Streamlit's bundled Source Code Pro
+baseFontSize = 14
+codeFontSize = "0.8rem"
+headingFontSizes = ["1.4rem", "1.2rem", "1.05rem", "0.95rem", "0.875rem", "0.8rem"]
+headingFontWeights = [600, 600, 600, 600, 600, 600]
+metricValueFontSize = "1.2rem"
+baseRadius = "0.4rem"
+buttonRadius = "0.4rem"
+primaryColor = "#2a78d6"
+showSidebarBorder = true
+
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/inter-latin-wght.woff2"
+weight = "100 900"
+style = "normal"
+unicodeRange = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD"
+
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/inter-latin-ext-wght.woff2"
+weight = "100 900"
+style = "normal"
+unicodeRange = "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF"
+
+[theme.light]
+primaryColor = "#2a78d6"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f5f7"
+textColor = "#1d2129"
+borderColor = "#e2e4e8"
+
+[theme.dark]
+primaryColor = "#4a90e2"
+backgroundColor = "#111318"
+secondaryBackgroundColor = "#1b1e25"
+textColor = "#e4e6ea"
+borderColor = "#2d313b"
+
+[client]
+# Hides the "Deploy" button and developer menu items (a local research tool, not a Community Cloud app).
+toolbarMode = "minimal"

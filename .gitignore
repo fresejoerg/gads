@@ -42,7 +42,10 @@ inspect_project.py
 
 # Architecture and design notes
 approach_docs/
-.streamlit/
+# .streamlit/config.toml carries the UI design tokens (theme, fonts, static serving);
+# everything else there (secrets.toml) stays local.
+.streamlit/*
+!.streamlit/config.toml
 
 # Tool config and test artefacts
 .antigravitycli/
