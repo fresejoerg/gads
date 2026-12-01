@@ -1,4 +1,6 @@
 import os
+import time
+import asyncio
 import ast
 import json
 import re
@@ -8,6 +10,7 @@ from litellm import acompletion
 from dotenv import load_dotenv
 from contextvars import ContextVar
 from gads.core.tracing import traceparent
+from gads.core.infra_signals import UNLOAD_SIGNS
 from typing import Optional, Dict, Any
 
 # Load environment variables from .env
@@ -35,6 +38,87 @@ class CodeGenerationError(RuntimeError):
         self.content_chars = content_chars
         self.reasoning_chars = reasoning_chars
         self.truncated = truncated
+
+class LocalModelUnloaded(RuntimeError):
+    """LM Studio holds no model: it ejected local_model mid-run. Infrastructure, not a step
+    failure. Callers wait with `await_local_model()` outside any per-call timeout and retry
+    the same call, spending no attempt (executor Coder loop, BaseAgent.run)."""
+
+
+class LocalModelUnavailable(RuntimeError):
+    """local_model did not come back within GADS_LOCAL_MODEL_WAIT_S, kept being ejected, or a
+    different model came back. Halts the run; the scorecard marks it void (not model evidence)."""
+
+
+# A mid-stream ejection surfaces as a dropped connection without that text (16:06, run
+# ee6eba66: MidStreamFallbackError/APIConnectionError); for these, ask LM Studio.
+_CONNECTION_ERRORS = ("APIConnectionError", "MidStreamFallbackError", "ServiceUnavailableError",
+                      "InternalServerError")
+
+
+def _exc_chain(exc: BaseException):
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        yield exc
+        exc = exc.__cause__ or exc.__context__
+
+
+def _unload_text(exc: BaseException) -> bool:
+    return any(s in str(e).lower() for e in _exc_chain(exc) for s in UNLOAD_SIGNS)
+
+
+async def _raise_if_unloaded(model: str, exc: BaseException) -> None:
+    """Re-raise a local call's failure as LocalModelUnloaded when LM Studio has ejected the
+    model. Everything else (timeouts, bad output, a genuine 400) passes through untouched."""
+    if "local_model" not in (model or "") or isinstance(exc, (CodeGenerationError, LocalModelUnloaded)):
+        return
+    if _unload_text(exc):
+        raise LocalModelUnloaded(f"LM Studio ejected local_model: {str(exc)[:300]}") from exc
+    if any(type(e).__name__ in _CONNECTION_ERRORS for e in _exc_chain(exc)):
+        from gads.core.registry import loaded_local_models
+        if await asyncio.to_thread(loaded_local_models) == []:
+            raise LocalModelUnloaded(f"LM Studio ejected local_model mid-call: {str(exc)[:300]}") from exc
+
+
+def _expected_engine() -> Optional[str]:
+    """The weights this run started on (engine_id stamped at launch, minus the @tag)."""
+    eid = str((trace_context.get() or {}).get("engine_id") or "")
+    name = eid.split("@")[0]
+    return name if name and name != "unknown" else None
+
+
+async def await_local_model(reason: str = "") -> str:
+    """Wait for LM Studio to serve local_model again; return its id. Polls the loaded list
+    every GADS_LOCAL_MODEL_POLL_S (30 s) up to GADS_LOCAL_MODEL_WAIT_S (900 s). Raises
+    LocalModelUnavailable on timeout, or at once if a different model comes back: the run
+    must not continue on other weights under the engine stamp it started with."""
+    from gads.core.registry import loaded_local_models
+    wait_s = float(os.getenv("GADS_LOCAL_MODEL_WAIT_S", "900"))
+    poll_s = max(1.0, float(os.getenv("GADS_LOCAL_MODEL_POLL_S", "30")))
+    expected = _expected_engine()
+    print(f"  [LLM] ⏸ local_model was ejected by LM Studio{f' ({reason})' if reason else ''}; "
+          f"waiting up to {wait_s:.0f}s for it to be loaded again"
+          f"{f' (expecting {expected})' if expected else ''}...", flush=True)
+    deadline = time.monotonic() + wait_s
+    while True:
+        loaded = await asyncio.to_thread(loaded_local_models)
+        if loaded and len(loaded) == 1:
+            if expected and loaded[0] != expected:
+                raise LocalModelUnavailable(
+                    f"a different model came back ({loaded[0]}); the run started on {expected}")
+            print(f"  [LLM] ▶ local_model is back ({loaded[0]}); retrying the call.", flush=True)
+            return loaded[0]
+        # None = LM Studio/proxy unreachable, [] = none loaded, >1 = alias ambiguous
+        # (operator mid-swap): all mean keep waiting.
+        if time.monotonic() >= deadline:
+            raise LocalModelUnavailable(
+                f"no model was loaded again within {wait_s:.0f}s (last seen: {loaded!r})")
+        await asyncio.sleep(poll_s)
+
+
+# Recoveries allowed per call site before an ejecting LM Studio counts as unavailable.
+MAX_LOCAL_MODEL_RECOVERIES = 3
 
 # Configure instructor with LiteLLM async completion
 client = instructor.patch(create=acompletion, mode=instructor.Mode.JSON_SCHEMA)
@@ -210,6 +294,15 @@ _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 
 
 async def get_code_completion(model: str, messages: list, stream_callback=None, **kwargs) -> str:
+    """Raw-code completion; an LM Studio ejection surfaces as LocalModelUnloaded."""
+    try:
+        return await _get_code_completion(model, messages, stream_callback, **kwargs)
+    except Exception as e:
+        await _raise_if_unloaded(model, e)
+        raise
+
+
+async def _get_code_completion(model: str, messages: list, stream_callback=None, **kwargs) -> str:
     """Plain-text completion that returns a Python code string (RAW CODE MODE).
 
     Small local models degenerate when forced to escape an entire script inside
@@ -312,6 +405,15 @@ async def get_code_completion(model: str, messages: list, stream_callback=None, 
 
 
 async def get_structured_completion(model: str, response_model, messages: list, stream_callback=None, **kwargs):
+    """Structured completion; an LM Studio ejection surfaces as LocalModelUnloaded."""
+    try:
+        return await _get_structured_completion(model, response_model, messages, stream_callback, **kwargs)
+    except Exception as e:
+        await _raise_if_unloaded(model, e)
+        raise
+
+
+async def _get_structured_completion(model: str, response_model, messages: list, stream_callback=None, **kwargs):
     """
     Wrapper around litellm to get validated Pydantic objects.
     Supports streaming reasoning tokens to a callback, stripping <think> tags,

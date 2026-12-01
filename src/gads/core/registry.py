@@ -589,6 +589,24 @@ _SERVED_MODEL: Optional[str] = None
 _SERVED_MODEL_PROBED = False
 
 
+def loaded_local_models(timeout: float = 10.0, raise_errors: bool = False) -> Optional[List[str]]:
+    """Chat models LM Studio currently holds loaded, via the proxy's key-authenticated
+    pass-through (MyLocalStack litellm_config.yaml, /lmstudio/api/v0/models; the backend in
+    WSL cannot reach LM Studio directly). [] = LM Studio answered and holds none (ejected);
+    None = could not ask (proxy or LM Studio down), unless `raise_errors`."""
+    try:
+        base = LITELLM_URL.rstrip("/").removesuffix("/v1")
+        r = httpx.get(f"{base}/lmstudio/api/v0/models",
+                      headers={"Authorization": f"Bearer {LITELLM_KEY}"}, timeout=timeout)
+        r.raise_for_status()
+        return [m.get("id") for m in (r.json() or {}).get("data", [])
+                if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm") and m.get("id")]
+    except Exception:
+        if raise_errors:
+            raise
+        return None
+
+
 def resolve_served_model(timeout: float = 20.0, force: bool = False) -> Optional[str]:
     """The model LM Studio currently serves behind the `local_model` alias, or None.
 
@@ -609,12 +627,7 @@ def resolve_served_model(timeout: float = 20.0, force: bool = False) -> Optional
     # `unknown` that way. Exactly one loaded chat model is required. With several, the
     # alias's target is ambiguous and we fall through rather than guess.
     try:
-        base = LITELLM_URL.rstrip("/").removesuffix("/v1")
-        r = httpx.get(f"{base}/lmstudio/api/v0/models",
-                      headers={"Authorization": f"Bearer {LITELLM_KEY}"}, timeout=timeout)
-        r.raise_for_status()
-        loaded = [m.get("id") for m in (r.json() or {}).get("data", [])
-                  if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm") and m.get("id")]
+        loaded = loaded_local_models(timeout=timeout, raise_errors=True)
         if len(loaded) == 1:
             _SERVED_MODEL, _SERVED_MODEL_PROBED = loaded[0], True
             print(f"  [Registry] Served local engine: {_SERVED_MODEL} (LM Studio loaded model)", flush=True)

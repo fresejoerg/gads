@@ -9,7 +9,8 @@ reached final reporting and, on the final attempt, every node executed and met i
 contract's required_metrics and required_variables. Any critical fail -> FAIL. No critical
 fail but some critical rubric not evaluable -> INCONCLUSIVE. A run still in progress, or a
 project whose workflow was never launched or whose workflow rows are gone, is NOT_EVALUABLE. A run abandoned mid-run
-(backend died) is FAIL with run.void_suspected=true. There is no weighted composite
+(backend died), or halted because LM Studio ejected local_model and it never came back
+(core/infra_signals.py), is FAIL with run.void_suspected=true. There is no weighted composite
 score: dimensions report pass/fail counts.
 
 Deliberately NOT rubrics: the Critique's approval and the CompletenessVerifier's verdict.
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from gads.core.dial import node_attribution
+from gads.core.infra_signals import is_local_model_halt
 from gads.eval import benchmark as bench
 from gads.eval.record import RunRecord, load_run
 from gads.eval.rubrics import FAIL, NA, PASS, Check, node_checks, run_checks, terminal_state
@@ -193,9 +195,11 @@ def evaluate(rec: RunRecord, include_benchmark: bool = True) -> Dict[str, Any]:
         "benchmark": bench_block,
         "run": {
             "terminal_state": state,
-            # The process died mid-run: a harness failure, not evidence about the model
-            # (approach_docs/033 §4b). The verdict is still FAIL; consumers filter on this.
-            "void_suspected": state == "abandoned",
+            # A harness failure, not evidence about the model (approach_docs/033 §4b): the
+            # process died mid-run, or LM Studio ejected local_model and it never came back.
+            # The verdict is still FAIL; consumers filter on this.
+            "void_suspected": state == "abandoned" or (state == "halted"
+                                                       and is_local_model_halt(rec.narrative or "")),
             "workflow_attempts": len(rec.attempts),
             "recipe_id": fa.recipe_id if fa else None,
             "plan": "recipe_compiled" if (fa and fa.recipe_sections) else "planner_drafted" if fa else None,

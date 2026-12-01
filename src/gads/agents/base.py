@@ -38,7 +38,8 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
         registry template.
         """
         from gads.core.prompts import prompt_registry
-        from gads.core.llm import get_structured_completion
+        from gads.core.llm import (get_structured_completion, LocalModelUnloaded, LocalModelUnavailable,
+                                   await_local_model, MAX_LOCAL_MODEL_RECOVERIES)
 
         self.system_prompt = system_prompt if system_prompt is not None else prompt_registry.get_prompt(self.name)
         user_prompt = input_data if isinstance(input_data, str) else input_data.model_dump_json()
@@ -54,17 +55,30 @@ class BaseAgent(ABC, Generic[TIn, TOut]):
             # the 300s cloud convention. local_model timeout is forced to 600s inside
             # get_structured_completion.
             kwargs.setdefault("timeout", 300.0)
-        try:
-            content = await get_structured_completion(
-                model=self.model_str,
-                response_model=self.output_schema,
-                messages=messages,
-                stream_callback=stream_callback,
-                **kwargs
-            )
-        except Exception as e:
-            self._capture(messages, None, f"{type(e).__name__}: {e}")
-            raise
+        recoveries = 0
+        while True:
+            try:
+                content = await get_structured_completion(
+                    model=self.model_str,
+                    response_model=self.output_schema,
+                    messages=messages,
+                    stream_callback=stream_callback,
+                    **kwargs
+                )
+                break
+            except LocalModelUnloaded as e:
+                # LM Studio ejected the model: infrastructure, not this agent's failure.
+                # Wait for it and retry the same call (raises LocalModelUnavailable when it
+                # does not come back). A caller's own wait_for (SpecDrafter, Completeness-
+                # Verifier) still bounds this; both stages are fail-open.
+                recoveries += 1
+                if recoveries > MAX_LOCAL_MODEL_RECOVERIES:
+                    raise LocalModelUnavailable(
+                        f"LM Studio ejected local_model {recoveries} times during {self.name}") from e
+                await await_local_model(reason=self.name)
+            except Exception as e:
+                self._capture(messages, None, f"{type(e).__name__}: {e}")
+                raise
         self._capture(messages, content, None)
         return AgentResponse(content=content, model_used=self.model_str)
 

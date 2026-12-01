@@ -3481,8 +3481,14 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
 
     except Exception as e:
         print(f"❌ FATAL ERROR: {traceback.format_exc()}")
+        from gads.core.llm import LocalModelUnavailable
+        from gads.core.infra_signals import LOCAL_MODEL_HALT
+        # LM Studio ejected local_model and it did not come back (or other weights did):
+        # an infrastructure halt, which the scorecard marks void rather than a model failure.
+        _reason = (f"{LOCAL_MODEL_HALT}: {e}" if isinstance(e, LocalModelUnavailable)
+                   else f"Fatal system error: {str(e)}")
         with Session(engine) as session:
-            _mark_workflow_failed(session, project_id, f"Fatal system error: {str(e)}")
+            _mark_workflow_failed(session, project_id, _reason)
     finally:
         from gads.core.llm import trace_context
         try:

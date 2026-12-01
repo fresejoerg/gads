@@ -16,7 +16,8 @@ from gads.core.handover import HandoverManager
 from gads.core.error_ledger import (
     normalize_error_reason, record_error, record_resolution, common_pitfalls,
 )
-from gads.core.llm import CodeGenerationError
+from gads.core.llm import (CodeGenerationError, LocalModelUnloaded, LocalModelUnavailable,
+                           await_local_model, MAX_LOCAL_MODEL_RECOVERIES)
 from gads.core.stdout_clean import clean_stdout
 from sqlmodel import Session
 
@@ -1024,6 +1025,7 @@ class ExecutionManager:
                   f"'{fallback_native}' stays available only as a rescue.", flush=True)
 
         retry_count = 0
+        model_recoveries = 0  # LM Studio ejections survived in this task (no attempt spent)
         # Bound before the loop: the post-loop fallback block reads these, and a loop that
         # never runs a full iteration (max_attempts exhausted by a caller, or an early exit)
         # would otherwise leave them undefined and raise UnboundLocalError instead of
@@ -1487,6 +1489,20 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     )
                     break
                 retry_count += 1
+                continue
+
+            except LocalModelUnloaded as e:
+                # LM Studio ejected the model mid-call. Nothing about this attempt is the
+                # model's doing, so it costs no attempt: wait here, OUTSIDE the generation's
+                # wait_for (a wait inside it would be cut off and read as a timeout), then
+                # redo the same step. The heartbeat loop keeps the task alive meanwhile.
+                # await_local_model raises LocalModelUnavailable when it does not come back;
+                # that propagates out of run_task and halts the run as void.
+                model_recoveries += 1
+                if model_recoveries > MAX_LOCAL_MODEL_RECOVERIES:
+                    raise LocalModelUnavailable(
+                        f"LM Studio ejected local_model {model_recoveries} times during one task") from e
+                await await_local_model(reason=f"task {str(task_id)[:8] if task_id else ''}".strip())
                 continue
 
             except CodeGenerationError as e:
