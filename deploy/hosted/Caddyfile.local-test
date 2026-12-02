@@ -21,7 +21,7 @@
 	}
 }
 
-# The API (api.gads.frese.ai stand-in): dashboard iframe and downloads
+# The API (gads-api.frese.ai stand-in): dashboard iframe and downloads
 :8101 {
 	reverse_proxy backend:8001 {
 		header_up Cf-Access-Jwt-Assertion {$GADS_TEST_JWT}

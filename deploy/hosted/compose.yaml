@@ -118,7 +118,7 @@ services:
     image: cloudflare/cloudflared:2026.11.2
     restart: unless-stopped
     # A dashboard-managed tunnel: its public hostnames are set in Cloudflare
-    # (gads.frese.ai -> http://streamlit:8003, api.gads.frese.ai -> http://backend:8001).
+    # (gads.frese.ai -> http://streamlit:8003, gads-api.frese.ai -> http://backend:8001).
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?}

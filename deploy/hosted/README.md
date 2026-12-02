@@ -4,7 +4,7 @@ Plan and reasoning: `approach_docs/032_hosted_gads.md`. This folder is the deplo
 
 ```
 Browser ──https──▶ Cloudflare (Access login, Tunnel) ──▶ cloudflared ─┬─▶ streamlit :8003  (gads.frese.ai)
-                                                                      └─▶ backend   :8001  (api.gads.frese.ai)
+                                                                      └─▶ backend   :8001  (gads-api.frese.ai)
 backend ──▶ postgres (gads DB) · litellm ──▶ cloud providers / lmstudio-home (Tailscale) · Modal sandboxes
 ```
 
@@ -47,7 +47,10 @@ proxy container starts too, to check its config); sandboxes run on Modal under t
 2. Zero Trust → Networks → Tunnels: create a tunnel (Docker connector). Copy its token to
    `CF_TUNNEL_TOKEN`. Public hostnames:
    - `gads.frese.ai` → `http://streamlit:8003`
-   - `api.gads.frese.ai` → `http://backend:8001`
+   - `gads-api.frese.ai` → `http://backend:8001`
+   Use **single-level** names (`gads-api`, not `api.gads`): the free certificate covers only
+   `*.frese.ai`; a second level needs the paid Advanced Certificate Manager. In the newer
+   dashboard these are "Published application" routes, and the service URL includes `http://`.
 3. Zero Trust → Access → Applications: one self-hosted application covering **both**
    hostnames, policy "Allow" on an email allow-list (inviting a tester = adding an email).
    Copy its **AUD tag** to `GADS_CF_ACCESS_AUD` and the team domain
@@ -100,5 +103,5 @@ A restart abandons runs in flight (the workflow is an in-process task); deploy w
 ## Not yet (032 phase 4/5)
 
 Backups (nightly `pg_dump` of both databases + the workspaces volume, off-site, 14 days;
-`LITELLM_SALT_KEY` stored separately), an uptime check on `api.gads.frese.ai/health`, Modal
+`LITELLM_SALT_KEY` stored separately), an uptime check on `gads-api.frese.ai/health`, Modal
 cost capture and per-user sandbox caps, sandbox egress policy, workspace retention.

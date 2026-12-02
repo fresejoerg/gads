@@ -16,7 +16,7 @@ import httpx
 # Server-side calls (this process → backend): inside the hosted compose network.
 BACKEND_URL = os.getenv("GADS_BACKEND_URL", "http://127.0.0.1:8001")
 # Links the BROWSER opens (dashboard iframe, downloads): the public API hostname when hosted
-# (https://api.gads.frese.ai, behind the same Access application). Locally the same URL.
+# (https://gads-api.frese.ai, behind the same Access application). Locally the same URL.
 PUBLIC_BACKEND_URL = os.getenv("GADS_BACKEND_PUBLIC_URL", BACKEND_URL)
 CF_ACCESS_HEADER = "Cf-Access-Jwt-Assertion"
 
