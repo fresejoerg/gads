@@ -56,6 +56,7 @@ test_preference_model.pkl
 # Runtime data and local config
 gads_data/
 litellm_config.yaml
+!deploy/hosted/litellm_config.yaml
 crash_debug.log
 .chainlit/
 
