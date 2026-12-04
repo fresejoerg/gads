@@ -81,6 +81,14 @@ ns["splits"][1] = ns["splits"][0]
 check("a frame swapped inside a list is caught", len(drift(ex)) == 1)
 
 ex, ns = fresh()
+ns["tables"] = {"b.csv": ns["tables"]["b.csv"], "a.csv": ns["tables"]["a.csv"]}
+check("the same dict rebuilt in another key order is fine", drift(ex) == [])
+
+ex, ns = fresh()
+ns["tables"] = {k.replace(".csv", ""): v for k, v in ns["tables"].items()}
+check("renamed keys are caught", len(drift(ex)) == 1)
+
+ex, ns = fresh()
 ns["clean"] = {k: v.copy() for k, v in ns["tables"].items()}
 ns["clean"]["b.csv"].drop_duplicates("k", inplace=True)
 check("work on a copy under a NEW name is fine", drift(ex) == [])

@@ -922,7 +922,11 @@ def __gads_fp(_v, _d=0):
     if _d >= 3:
         return _t
     if isinstance(_v, dict):
-        _items = list(_v.items())[:200]
+        # Key order carries no meaning: a dict rebuilt in another order is unchanged.
+        try:
+            _items = sorted(_v.items(), key=lambda _kv: str(_kv[0]))[:200]
+        except Exception:
+            _items = list(_v.items())[:200]
         return _t + "{" + ",".join(str(_k)[:60] + ":" + __gads_fp(_x, _d + 1) for _k, _x in _items) + (",…" if len(_v) > 200 else "") + "}"
     if isinstance(_v, (list, tuple)):
         if any(getattr(_x, "shape", None) is not None or isinstance(_x, (dict, list, tuple)) for _x in _v[:200]):
