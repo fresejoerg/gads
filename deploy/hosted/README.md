@@ -88,10 +88,27 @@ Upload a file, run it on a cloud model, then (machine on) on `local_model`.
 
 ## 4. Deploy an update
 
+Code goes from the dev machine straight to the server over Tailscale SSH, so a deploy does
+not depend on Codeberg being up. One-time setup:
+
 ```bash
-git pull && export GADS_COMMIT=$(git rev-parse --short HEAD) \
-  && docker compose -f deploy/hosted/compose.yaml up -d --build
+# on the server: let a push update the checked-out branch (refused if the tree is dirty)
+git -C /opt/GADS config receive.denyCurrentBranch updateInstead
+# on the dev machine
+git remote add gads root@gads:/opt/GADS
 ```
+
+Then, per deploy:
+
+```bash
+git push origin main && git push gads main          # Codeberg stays the public home
+ssh root@gads 'cd /opt/GADS && export GADS_COMMIT=$(git rev-parse --short HEAD) \
+  && docker compose -f deploy/hosted/compose.yaml up -d --build'
+```
+
+The push only updates the files; nothing restarts until the `compose up`. Never edit files
+in `/opt/GADS` by hand: a dirty tree makes the push fail. `git pull` from Codeberg on the
+server still works as a fallback (its `origin` is unchanged).
 
 A restart abandons runs in flight (the workflow is an in-process task); deploy when idle.
 
