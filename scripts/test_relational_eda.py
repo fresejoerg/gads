@@ -120,6 +120,16 @@ def run_fallbacks(d, recipe, expected_rows=None):
           "n_subscriptions" in ns["joined"].columns, list(ns["joined"].columns))
     check("manifest has one entry per file", ns["n_manifest_files"] == len(tables),
           ns["n_manifest_files"])
+    # A failed model attempt can leave `relationships` in any shape (run 456545a4).
+    join_node = next(n for n in recipe.dag if n.id == "build_joined_view")
+    ns2 = {"tables": tables, "relationships": ["garbled by a failed attempt"]}
+    for name in native_closure(join_node.fallback_native, join_node.fallback_call):
+        exec(NATIVE_SOURCE[name], ns2)
+    try:
+        exec(join_node.fallback_call, ns2)
+        check("join fallback ignores a garbled `relationships`", ns2["join_row_delta"] == 0)
+    except Exception as e:  # noqa: BLE001
+        check("join fallback ignores a garbled `relationships`", False, f"{type(e).__name__}: {e}")
     return ns
 
 
@@ -176,6 +186,19 @@ oracle_t = reg.find_matches({"task_type": "analytics.exploratory", "data_modalit
 check("single-file data still routes to the single-table recipe",
       bool(oracle_t) and oracle_t[0].id == "tabular_eda.descriptive.standard",
       [r.id for r in oracle_t])
+
+rel = KnowledgeRegistry.data_looks_relational
+check("users/events/subscriptions look relational", rel({
+    "users.csv": ["user_id", "signup_date", "acquisition_channel"],
+    "subscriptions.csv": ["user_id", "plan_tier", "monthly_price", "started_at", "ended_at"],
+    "events.csv": ["event_id", "user_id", "event_date", "messages_sent", "platform"]}))
+check("train/test split is not relational", not rel({
+    "train.csv": ["id", "a", "b", "c", "target"], "test.csv": ["id", "a", "b", "c"]}))
+check("monthly partitions are not relational", not rel({
+    "jan.csv": ["date", "store", "sales"], "feb.csv": ["date", "store", "sales"]}))
+check("one file is not relational", not rel({"data.csv": ["a", "b"]}))
+check("unrelated files (no shared column) are not relational", not rel({
+    "a.csv": ["x", "y"], "b.csv": ["p", "q"]}))
 
 print("\n4. manifest merge")
 ns = {}

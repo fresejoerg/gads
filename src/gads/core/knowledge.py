@@ -538,6 +538,25 @@ class KnowledgeRegistry:
                 return True
         return False
 
+    @staticmethod
+    def data_looks_relational(column_sets: Dict[str, List[str]], max_jaccard: float = 0.5) -> bool:
+        """True when the data files form related tables: two files share at least one
+        column name while their column sets otherwise differ (Jaccard < `max_jaccard`) —
+        users / events / subscriptions joined by user_id. Splits or partitions of ONE
+        table (train/test, monthly extracts) share nearly all columns and stay False.
+
+        Deterministic evidence for the modality label, which models get wrong: in run
+        6ed4f55a a local Router called users/events/subscriptions `tabular`."""
+        names = [n for n, cols in column_sets.items() if cols]
+        for i in range(len(names)):
+            a = {str(c).strip().lower() for c in column_sets[names[i]]}
+            for j in range(i + 1, len(names)):
+                b = {str(c).strip().lower() for c in column_sets[names[j]]}
+                shared = a & b
+                if shared and len(shared) / len(a | b) < max_jaccard:
+                    return True
+        return False
+
     def label_conflicts(self, recipe: "Recipe", task_type: Any = None,
                         data_modality: Any = None) -> List[str]:
         """Why `recipe` does NOT cover these labels — [] when it does, or when there is

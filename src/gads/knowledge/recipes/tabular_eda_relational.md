@@ -72,6 +72,8 @@ dag:
       `n_relationships` and `n_orphan_rows` (total orphan child rows) as plain integers, and
       print each relationship on one line. Draw a small entity-relationship diagram
       (tables as boxes, relationships as labelled edges) and save it with `plt.savefig`.
+      This recipe only runs on related tables, so finding none means the search was wrong:
+      end the step with `assert n_relationships >= 1`.
     depends_on: [load_tables]
     worker_tier: T2
     produces: [relationships, n_relationships, n_orphan_rows]
@@ -151,7 +153,9 @@ dag:
     required_metrics: [n_joined_rows, join_row_delta]
     attached_skills: [tabular_profiling]
     fallback_native: gads_build_joined_view
-    fallback_call: "joined, join_log = gads_build_joined_view(tables, relationships); join_grain = join_log[0]['step'].split(': ', 1)[1]; n_joined_rows = len(joined); join_row_delta = n_joined_rows - len(tables[join_grain])"
+    # Re-derives the relationships from `tables` rather than trusting the model's
+    # `relationships`, whose shape a failed upstream attempt may have changed (run 456545a4).
+    fallback_call: "joined, join_log = gads_build_joined_view(tables, gads_infer_relationships(tables)); join_grain = join_log[0]['step'].split(': ', 1)[1]; n_joined_rows = len(joined); join_row_delta = n_joined_rows - len(tables[join_grain])"
     report:
       title: Joined view
     postconditions:

@@ -1672,6 +1672,20 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     intent = router_res.content
                     span.end(output=intent.model_dump())
 
+                    # Structural evidence beats the model's modality label: files that
+                    # share a key but otherwise differ are related tables (run 6ed4f55a:
+                    # a local Router called users/events/subscriptions `tabular`).
+                    try:
+                        _colsets = {f.name: list((f.columns_and_dtypes or {}).get("schema", {}).keys())
+                                    for f in planner_files}
+                        if (intent and str(intent.data_modality or "").lower() != "relational"
+                                and registry.data_looks_relational(_colsets)):
+                            print(f"  [Router] Data files share keys but differ in columns — "
+                                  f"modality '{intent.data_modality}' -> 'relational'.", flush=True)
+                            intent.data_modality = "relational"
+                    except Exception as _e_rel:
+                        print(f"  [Router] Structural modality check skipped: {_e_rel}", flush=True)
+
                     # Inline Knowledge Retrieval — prefer Router match, fall back to SpecDrafter hint
                     if disable_recipes:
                         recipe_id = None
@@ -1681,6 +1695,16 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     else:
                         recipe_id = intent.matched_recipe_id
                         recipe = registry.get_recipe(recipe_id) if recipe_id else None
+                        # The Router's own match must cover its (possibly corrected) labels.
+                        _router_match_dropped = False
+                        _rm_conf = registry.label_conflicts(recipe, intent.task_type,
+                                                            intent.data_modality) if recipe else []
+                        if _rm_conf:
+                            print(f"  [Router] Dropping Router match '{recipe_id}': "
+                                  f"{'; '.join(_rm_conf)}.", flush=True)
+                            recipe, recipe_id = None, None
+                            intent.matched_recipe_id = None
+                            _router_match_dropped = True
                         # An explicit override (spec pin, or the SpecDrafter's hint when the
                         # Router found nothing) always compiles deterministically regardless
                         # of the Router's own confidence — it wasn't the Router's choice to
@@ -1724,6 +1748,15 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                                 recipe = _alt[0] if _alt else None
                                 recipe_id = recipe.id if recipe else None
                             pin_forced = recipe is not None
+                        if not recipe and _router_match_dropped:
+                            _alt = registry.find_matches(
+                                {"task_type": intent.task_type, "data_modality": intent.data_modality},
+                                formalized_objective)
+                            if _alt:
+                                recipe, recipe_id = _alt[0], _alt[0].id
+                                pin_forced = True
+                                print(f"  [Router] Oracle match for the corrected labels: {recipe_id}.",
+                                      flush=True)
 
                         if recipe is None:
                             recipe_tier = "none"
