@@ -31,6 +31,8 @@ from .survival import (gads_make_surv_target, gads_evaluate_survival, gads_cox_p
 from .eda import (gads_profile_dataframe, gads_assess_quality, gads_recommend_split,
                   gads_recommend_transformations, gads_write_transformation_manifest,
                   gads_apply_transformations, gads_eda_summary)
+from .relational import (gads_load_tables, gads_infer_relationships,
+                         gads_assess_table_quality, gads_build_joined_view)
 from .model_selection import (gads_load_prepared_split, gads_dataset_facts,
                               gads_default_shortlist, gads_candidate_bakeoff,
                               gads_tune_model, gads_evaluate_holdout,
@@ -78,6 +80,13 @@ NATIVE_REGISTRY: Dict[str, Callable] = {
     "gads_write_transformation_manifest": gads_write_transformation_manifest,
     "gads_apply_transformations": gads_apply_transformations,
     "gads_eda_summary": gads_eda_summary,
+    # Relational EDA (tabular_eda.relational.standard). Fallback-only, like the EDA
+    # judgment natives above: loading every file, key/relationship discovery, per-table
+    # quality and the fan-out-safe joined view. Not in any preamble.
+    "gads_load_tables": gads_load_tables,
+    "gads_infer_relationships": gads_infer_relationships,
+    "gads_assess_table_quality": gads_assess_table_quality,
+    "gads_build_joined_view": gads_build_joined_view,
     # Model selection (approach_docs/022). Split along the 019 line: the four PROTOCOL
     # natives below are auto-injected via MODEL_SELECTION_PREAMBLE because the recipe's
     # intents tell the Coder to call them by name (identical folds, budgeted HPO, held-out
@@ -487,6 +496,25 @@ KNOWLEDGE_GRAPH_PREAMBLE = (
 
 
 NATIVE_SOURCE = {name: _inspect.getsource(fn) for name, fn in NATIVE_REGISTRY.items()}
+
+
+def native_closure(name, call=""):
+    """`name` plus every registered native its source (or `call`) references,
+    transitively, ordered so that dependencies come first. The fallback path injects this
+    set: a native may build on another (gads_recommend_transformations calls
+    gads_profile_dataframe), and injecting the named function alone NameErrors in exactly
+    the state a fallback exists for."""
+    import re as _re
+    needed, frontier = [], [name]
+    while frontier:
+        cur = frontier.pop()
+        if cur in needed or cur not in NATIVE_SOURCE:
+            continue
+        needed.append(cur)
+        text = NATIVE_SOURCE[cur] + (call if cur == name else "")
+        frontier.extend(n for n in NATIVE_SOURCE
+                        if n not in needed and _re.search(rf"\b{n}\b", text))
+    return list(reversed(needed))
 
 
 # Keyword → preamble routing table. Single source of truth for "which native definitions

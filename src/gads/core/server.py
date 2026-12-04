@@ -1536,8 +1536,23 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             if p_state and p_state.last_state_json:
                 disable_recipes = p_state.last_state_json.get("disable_recipes", False)
 
+        # A pin is only honoured for data it was written for: if the spec's own taxonomy
+        # declares a modality the pinned recipe does not cover, the pin is dropped and
+        # the Router decides (as for an unpinned spec). Run d9cc90c3: a single-table
+        # recipe pinned on `relational` data analysed one merged table and scored PASS.
+        if spec_pinned_recipe and not disable_recipes:
+            _pinned_chk = registry.get_recipe(spec_pinned_recipe)
+            _spec_tax = spec_hints.get("taxonomy") if isinstance(spec_hints.get("taxonomy"), dict) else {}
+            _conf = (registry.label_conflicts(_pinned_chk, data_modality=_spec_tax.get("modality"))
+                     if _pinned_chk else [])
+            if _conf:
+                print(f"  [Router] Ignoring spec pin '{spec_pinned_recipe}': {'; '.join(_conf)}. "
+                      f"Routing normally.", flush=True)
+                spec_pinned_recipe = None
+                spec_hints.pop("recipe_id", None)
+
         # 1. ROUTING (Resilient & Resourced)
-        router_fallback = ["local_model"] if get_local_only() else ["gemini-3.5-flash-lite"]
+        router_fallback =["local_model"] if get_local_only() else ["gemini-3.5-flash-lite"]
         router_model = resolve_stage_model("Router", hierarchy.get("T3", {}).get("models", router_fallback)[0])
 
         intent = None
@@ -1691,6 +1706,23 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         if not recipe and spec_hints.get("recipe_id"):
                             recipe_id = spec_hints.get("recipe_id")
                             recipe = registry.get_recipe(recipe_id) if recipe_id else None
+                            # The SpecDrafter picked this id from a bare list, without the
+                            # recipes' routing metadata. Compile it only if it covers what
+                            # the Router classified; otherwise take the coverage oracle's
+                            # head (if any) instead of a recipe built for other data.
+                            _hint_conf = (registry.label_conflicts(recipe, intent.task_type,
+                                                                   intent.data_modality)
+                                          if recipe and intent else [])
+                            if _hint_conf:
+                                _alt = registry.find_matches(
+                                    {"task_type": intent.task_type,
+                                     "data_modality": intent.data_modality},
+                                    formalized_objective)
+                                print(f"  [Router] Ignoring SpecDrafter hint '{recipe_id}': "
+                                      f"{'; '.join(_hint_conf)}. Oracle match: "
+                                      f"{_alt[0].id if _alt else 'none'}.", flush=True)
+                                recipe = _alt[0] if _alt else None
+                                recipe_id = recipe.id if recipe else None
                             pin_forced = recipe is not None
 
                         if recipe is None:

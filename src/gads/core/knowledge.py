@@ -538,6 +538,36 @@ class KnowledgeRegistry:
                 return True
         return False
 
+    def label_conflicts(self, recipe: "Recipe", task_type: Any = None,
+                        data_modality: Any = None) -> List[str]:
+        """Why `recipe` does NOT cover these labels — [] when it does, or when there is
+        nothing to compare against. Each argument may be a label or a list of labels; a
+        missing / 'unknown' side is never a conflict.
+
+        Guards a recipe that was not chosen by matching: the SpecDrafter's guessed
+        recipe_id (a bare id picked from a list, without the recipes' routing metadata)
+        and a pin in a spec file. Run d9cc90c3 compiled the single-table EDA recipe on
+        data the Router had labelled `relational`, because the guess was never checked."""
+        def _labels(v):
+            vals = v if isinstance(v, (list, tuple)) else [v]
+            return [str(x) for x in vals if x and str(x).lower() not in ("unknown", "none")]
+
+        applies = recipe.applies_when or {}
+        problems = []
+        mods = _labels(data_modality)
+        declared_mods = applies.get("data_modality") or []
+        if mods and declared_mods and not any(
+                self._label_covers(declared_mods, m,
+                                   lambda a, b: tx.canonical_modality(a) == tx.canonical_modality(b))
+                for m in mods):
+            problems.append(f"modality {mods} not in recipe's {declared_mods}")
+        tasks = _labels(task_type)
+        declared_tasks = applies.get("task_type") or []
+        if tasks and declared_tasks and not any(
+                self._label_covers(declared_tasks, t, tx.tasks_overlap) for t in tasks):
+            problems.append(f"task {tasks} not in recipe's {declared_tasks}")
+        return problems
+
     @staticmethod
     def _label_covers(declared, target, matches) -> bool:
         """True if any of a recipe's declared labels covers `target`. Exact string

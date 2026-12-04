@@ -1632,9 +1632,18 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
             from gads.knowledge.native import traced as _traced
         except Exception:
             _traced = lambda src: src
+        # The named native plus every registered native it (or the canonical call)
+        # references, transitively: a fallback such as gads_recommend_transformations
+        # calls gads_profile_dataframe, and injecting the one function alone would
+        # NameError in exactly the state the fallback exists for.
+        try:
+            from gads.knowledge.native import native_closure as _closure
+            needed = _closure(fallback_native, fallback_call)
+        except Exception:
+            needed = [fallback_native]
         fb_preamble = (
             "import warnings as _wfb\n_wfb.filterwarnings('ignore')\n"
-            + _traced(NATIVE_SOURCE[fallback_native]) + "\n"
+            + "\n".join(_traced(NATIVE_SOURCE[n]) for n in needed) + "\n"
             "if '_gads_insights' not in globals(): _gads_insights = []\n"
             "def gads_emit_insight(artifact, insight, evidence=''):\n"
             "    _gads_insights.append({'artifact': artifact, 'insight': insight, 'evidence': evidence})\n"

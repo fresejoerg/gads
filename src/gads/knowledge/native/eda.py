@@ -252,7 +252,7 @@ def gads_recommend_split(df, profile=None, quality=None, target_col=None,
 def gads_recommend_transformations(df, profile=None, quality=None, target_col=None,
                                    ml_intent=False, source_file="dataset",
                                    write_path="eda_transformations.meta.json",
-                                   split=None):
+                                   split=None, merge=False):
     """Deterministic transformation recommendations — the conservative fallback for the
     recipe's judgment node, so a weak model can never block the manifest.
 
@@ -386,6 +386,21 @@ def gads_recommend_transformations(df, profile=None, quality=None, target_col=No
         },
     }
 
+    if merge:
+        import os as _os_m
+        if _os_m.path.exists(write_path):
+            try:
+                with open(write_path) as _fm:
+                    _prev = json.load(_fm)
+                _files = dict(_prev.get("files") or {})
+                _files.update(manifest["files"])
+                manifest["files"] = _files
+                if manifest.get("split") is None:
+                    manifest["split"] = _prev.get("split")
+                if manifest.get("target_column") is None:
+                    manifest["target_column"] = _prev.get("target_column")
+            except (ValueError, OSError):
+                pass
     with open(write_path, "w") as f:
         json.dump(manifest, f, indent=2, default=str)
     n_drop = sum(1 for c in columns.values() if c["recommended_impute"] == "drop_column")
@@ -396,7 +411,7 @@ def gads_recommend_transformations(df, profile=None, quality=None, target_col=No
 
 def gads_write_transformation_manifest(decisions, df=None, target_column=None, split=None,
                                        source_file="dataset", profile=None, quality=None,
-                                       write_path="eda_transformations.meta.json"):
+                                       write_path="eda_transformations.meta.json", merge=False):
     """Serialize per-column transformation DECISIONS into the canonical manifest.
 
     The split of labour that matters: choosing a strategy per column is judgment and stays
@@ -410,6 +425,10 @@ def gads_write_transformation_manifest(decisions, df=None, target_column=None, s
     flags (the `recommended_` prefix is optional). Unknown vocabulary values raise, loudly,
     rather than producing a manifest the applier will reject later. Measured statistics are
     filled in from `profile` / `quality` / `df` when available.
+
+    `merge=True` (several files, e.g. the relational EDA recipe: one call per table) keeps
+    the other files' entries already in `write_path` and replaces only `source_file`'s; a
+    split is kept unless this call supplies one. The default overwrites, as before.
     """
     import json
 
@@ -513,6 +532,21 @@ def gads_write_transformation_manifest(decisions, df=None, target_column=None, s
             }
         },
     }
+    if merge:
+        import os as _os_m
+        if _os_m.path.exists(write_path):
+            try:
+                with open(write_path) as _fm:
+                    _prev = json.load(_fm)
+                _files = dict(_prev.get("files") or {})
+                _files.update(manifest["files"])
+                manifest["files"] = _files
+                if manifest.get("split") is None:
+                    manifest["split"] = _prev.get("split")
+                if manifest.get("target_column") is None:
+                    manifest["target_column"] = _prev.get("target_column")
+            except (ValueError, OSError):
+                pass
     with open(write_path, "w") as f:
         json.dump(manifest, f, indent=2, default=str)
     print(f"  [EDA] Wrote {write_path}: {len(columns)} columns, "
