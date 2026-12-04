@@ -392,7 +392,8 @@ def _stream(t) -> None:
         st.markdown("**Sandbox output**")
         st.code(stdout, language="text")
     elif t["assigned_to"] not in ("Router", "Planner"):
-        st.caption("Sandbox is starting up…")
+        # No stdout yet: usually the model is still writing the step's code. Not a sandbox probe.
+        st.caption("No sandbox output yet: waiting for the model's code…")
 
 
 def _task_body(t, is_step: bool) -> None:
