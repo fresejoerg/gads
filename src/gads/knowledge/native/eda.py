@@ -867,3 +867,185 @@ def gads_eda_summary(profile=None, quality=None, manifest=None,
         f.write(text)
     print(f"  [EDA] Wrote {write_path} ({len(text)} chars)")
     return text
+
+
+def gads_parse_dates(s, dayfirst=None, min_year=1900, max_year=2100):
+    """Parse a date column that mixes representations, and report what it found.
+
+    A correctness primitive for a general class of problem: one column holding ISO dates,
+    slash/dot/dash dates in day-month or month-day order, dates with month names, compact
+    YYYYMMDD, and Unix timestamps in s/ms/us/ns. `pd.to_datetime` with one `format=`
+    fails on such a column, and without one it guesses per value and silently swaps day
+    and month. Each value is classified and parsed by its own representation:
+
+    - numbers: Unix epoch, unit chosen by magnitude (10 digits s, 13 ms, 16 us, 19 ns),
+      or YYYYMMDD for 8 digits; kept only if the year lies in [min_year, max_year];
+    - ISO 8601 (year first): parsed as ISO;
+    - numeric day/month/year with / . or - : the order is decided for the WHOLE column
+      from evidence (a first part > 12 means day first, a second part > 12 means month
+      first). Without evidence `dayfirst` decides (default month first) and the order is
+      reported as "ambiguous"; with evidence both ways it is reported as "conflicting"
+      and each value with a part > 12 follows its own evidence;
+    - anything else (month names, free text): pandas' per-value parser.
+    Time-zone-aware values are converted to UTC and made naive.
+
+    Returns (parsed, report): a datetime64 Series on the input's index (NaT where a value
+    could not be parsed; the input is not modified) and a dict with n_values, n_parsed,
+    n_unparseable, unparseable_examples, formats {representation: count},
+    day_month_order (day_first / month_first / ambiguous / conflicting / None),
+    n_ambiguous_order, n_tz_converted, n_out_of_range (parsed but outside the year range,
+    kept), min, max.
+    """
+    import re
+    import warnings
+    import pandas as pd
+
+    s = pd.Series(s)
+    if pd.api.types.is_datetime64_any_dtype(s):
+        out = s.dt.tz_convert("UTC").dt.tz_localize(None) if getattr(s.dt, "tz", None) else s
+        vals = out.dropna()
+        return out, {"n_values": int(len(vals)), "n_parsed": int(len(vals)), "n_unparseable": 0,
+                     "unparseable_examples": [], "formats": {"datetime": int(len(vals))},
+                     "day_month_order": None, "n_ambiguous_order": 0, "n_tz_converted": 0,
+                     "n_out_of_range": int(((vals.dt.year < min_year) | (vals.dt.year > max_year)).sum()),
+                     "min": str(vals.min()) if len(vals) else None,
+                     "max": str(vals.max()) if len(vals) else None}
+
+    out = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    raw = s.where(s.notna())
+    txt = raw.dropna().astype(str).str.strip()
+    txt = txt[txt != ""]
+    # Floats read from CSV ("1704067200.0") are still integers.
+    txt = txt.str.replace(r"^(\d+)\.0+$", r"\1", regex=True)
+    formats, n_tz = {}, 0
+
+    def _naive(p):
+        nonlocal n_tz
+        if getattr(p.dt, "tz", None) is not None:
+            n_tz += int(p.notna().sum())
+            p = p.dt.tz_convert("UTC").dt.tz_localize(None)
+        return p.astype("datetime64[ns]")
+
+    def _put(mask, parsed, name):
+        parsed = _naive(parsed)
+        ok = parsed.notna()
+        if ok.any():
+            out.loc[parsed.index[ok]] = parsed[ok]
+            formats[name] = formats.get(name, 0) + int(ok.sum())
+        return mask
+
+    def _iso(t):
+        # Naive and offset-carrying values cannot share one to_datetime call.
+        aware = t.str.contains(r"(?:Z|[+-]\d{2}:?\d{2})$", regex=True)
+        res = pd.Series(pd.NaT, index=t.index, dtype="datetime64[ns]")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if (~aware).any():
+                res[~aware] = pd.to_datetime(t[~aware], format="ISO8601", errors="coerce")
+            if aware.any():
+                pa = pd.to_datetime(t[aware], format="ISO8601", errors="coerce", utc=True)
+                nonlocal n_tz
+                n_tz += int(pa.notna().sum())
+                res[aware] = pa.dt.tz_localize(None)
+        return res
+
+    done = pd.Series(False, index=txt.index)
+
+    # 1. numbers: epoch by magnitude, or YYYYMMDD
+    num = txt.str.fullmatch(r"-?\d+")
+    if num.any():
+        digits = txt[num].str.lstrip("-").str.len()
+        for n_dig, unit in ((8, None), (9, "s"), (10, "s"), (12, "ms"), (13, "ms"),
+                            (15, "us"), (16, "us"), (18, "ns"), (19, "ns")):
+            idx = digits.index[digits == n_dig]
+            if not len(idx):
+                continue
+            if unit is None:
+                p = pd.to_datetime(txt[idx], format="%Y%m%d", errors="coerce")
+                name = "yyyymmdd"
+            else:
+                p = pd.to_datetime(pd.to_numeric(txt[idx]), unit=unit, errors="coerce")
+                name = f"epoch_{unit}"
+            p = p.where((p.dt.year >= min_year) & (p.dt.year <= max_year))
+            _put(idx, p, name)
+            done[idx[p.notna().to_numpy()]] = True
+
+    # 2. ISO 8601, year first
+    iso = ~done & txt.str.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}([ T]|$)")
+    if iso.any():
+        p = _iso(txt[iso].str.replace(r"^(\d{4})[/.](\d{1,2})[/.]", r"\1-\2-", regex=True))
+        _put(iso, p, "iso8601")
+        done[iso[iso].index[p.notna().to_numpy()]] = True
+
+    # 3. numeric day/month/year: decide the order for the column
+    dmy_re = r"^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2}|\d{4})(?:[ T](.*))?$"
+    dmy = ~done & txt.str.match(dmy_re)
+    order, n_amb = None, 0
+    if dmy.any():
+        parts = txt[dmy].str.extract(dmy_re)
+        a, b = parts[0].astype(int), parts[1].astype(int)
+        day_ev, mon_ev = bool((a > 12).any()), bool((b > 12).any())
+        if day_ev and mon_ev:
+            order = "conflicting"
+        elif day_ev:
+            order = "day_first"
+        elif mon_ev:
+            order = "month_first"
+        else:
+            order = "ambiguous"
+        col_dayfirst = (order == "day_first") or (order in ("ambiguous", "conflicting") and bool(dayfirst))
+        per_value_dayfirst = pd.Series(col_dayfirst, index=parts.index)
+        if order == "conflicting":
+            per_value_dayfirst[a > 12] = True
+            per_value_dayfirst[b > 12] = False
+        n_amb = int(((a <= 12) & (b <= 12) & (a != b)).sum()) if order in ("ambiguous", "conflicting") else 0
+        for df_flag in (True, False):
+            idx = per_value_dayfirst.index[per_value_dayfirst == df_flag]
+            if not len(idx):
+                continue
+            d = parts.loc[idx, 0] if df_flag else parts.loc[idx, 1]
+            m = parts.loc[idx, 1] if df_flag else parts.loc[idx, 0]
+            y = parts.loc[idx, 2].where(parts.loc[idx, 2].str.len() == 4,
+                                         ("20" + parts.loc[idx, 2]).where(parts.loc[idx, 2].astype(int) < 70,
+                                                                          "19" + parts.loc[idx, 2]))
+            rest = parts.loc[idx, 3].fillna("")
+            iso_txt = y + "-" + m.str.zfill(2) + "-" + d.str.zfill(2) + rest.where(rest == "", " " + rest)
+            p = _iso(iso_txt)
+            _put(idx, p, "day_first" if df_flag else "month_first")
+            done[idx[p.notna().to_numpy()]] = True
+
+    # 4. everything else: month names, free text
+    rest_idx = done.index[~done]
+    if len(rest_idx):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                p = pd.to_datetime(txt[rest_idx], format="mixed", errors="coerce",
+                                   dayfirst=bool(dayfirst))
+            except Exception:
+                p = pd.Series([pd.to_datetime(v, errors="coerce") for v in txt[rest_idx]],
+                              index=rest_idx)
+            if p.dtype == object:  # mixed offsets
+                p = pd.to_datetime(txt[rest_idx], format="mixed", errors="coerce", utc=True)
+        _put(rest_idx, p, "other")
+        done[rest_idx[p.notna().to_numpy()]] = True
+
+    vals = out.loc[txt.index].dropna()
+    bad = txt[~done]
+    n_oor = int(((vals.dt.year < min_year) | (vals.dt.year > max_year)).sum())
+    report = {
+        "n_values": int(len(txt)),
+        "n_parsed": int(done.sum()),
+        "n_unparseable": int((~done).sum()),
+        "unparseable_examples": bad.unique()[:5].tolist(),
+        "formats": formats,
+        "day_month_order": order,
+        "n_ambiguous_order": n_amb,
+        "n_tz_converted": n_tz,
+        "n_out_of_range": n_oor,
+        "min": str(vals.min()) if len(vals) else None,
+        "max": str(vals.max()) if len(vals) else None,
+    }
+    print(f"  [Dates] {getattr(s, 'name', '') or 'column'}: {report['n_parsed']}/{report['n_values']} parsed, "
+          f"formats={formats}, order={order}, unparseable={report['n_unparseable']}")
+    return out, report

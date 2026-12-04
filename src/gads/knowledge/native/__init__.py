@@ -30,7 +30,7 @@ from .survival import (gads_make_surv_target, gads_evaluate_survival, gads_cox_p
                        gads_kaplan_meier, gads_plot_survival_curves)
 from .eda import (gads_profile_dataframe, gads_assess_quality, gads_recommend_split,
                   gads_recommend_transformations, gads_write_transformation_manifest,
-                  gads_apply_transformations, gads_eda_summary)
+                  gads_apply_transformations, gads_eda_summary, gads_parse_dates)
 from .relational import (gads_load_tables, gads_infer_relationships,
                          gads_assess_table_quality, gads_build_joined_view)
 from .model_selection import (gads_load_prepared_split, gads_dataset_facts,
@@ -80,6 +80,9 @@ NATIVE_REGISTRY: Dict[str, Callable] = {
     "gads_write_transformation_manifest": gads_write_transformation_manifest,
     "gads_apply_transformations": gads_apply_transformations,
     "gads_eda_summary": gads_eda_summary,
+    # Correctness primitive, model-callable (EDA_PREAMBLE): parsing a date column that
+    # mixes representations has one right answer, and pandas' guessing swaps day/month.
+    "gads_parse_dates": gads_parse_dates,
     # Relational EDA (tabular_eda.relational.standard). Fallback-only, like the EDA
     # judgment natives above: loading every file, key/relationship discovery, per-table
     # quality and the fan-out-safe joined view. Not in any preamble.
@@ -442,6 +445,7 @@ EDA_PREAMBLE = (
     + "\n\n".join(_inspect.getsource(_fn) for _fn in (
         _eda_mod.gads_write_transformation_manifest,
         _eda_mod.gads_apply_transformations,
+        _eda_mod.gads_parse_dates,
     ))
 )
 
@@ -538,7 +542,8 @@ _PREAMBLE_ROUTES = (
     ("model-audit", ("gads_audit_model", "EstimatorReport", "skore"),
      lambda: MODEL_AUDIT_PREAMBLE),
     ("eda", ("gads_apply_transformations", "gads_write_transformation_manifest",
-             "eda_transformations.meta.json", "transformation_provenance"),
+             "eda_transformations.meta.json", "transformation_provenance",
+             "gads_parse_dates"),
      lambda: EDA_PREAMBLE),
     ("model-selection", ("gads_candidate_bakeoff", "gads_tune_model",
                          "gads_audit_model_choice", "gads_feature_importance",

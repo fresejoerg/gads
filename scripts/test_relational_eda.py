@@ -216,5 +216,33 @@ with tempfile.TemporaryDirectory() as d:
     check("merge=True keeps the other files",
           sorted(json.load(open(path))["files"]) == ["a.csv", "b.csv"])
 
+print("\n5. gads_parse_dates (general date-representation cases)")
+from gads.knowledge.native import NATIVE_REGISTRY, preamble_for_code  # noqa: E402
+P = NATIVE_REGISTRY["gads_parse_dates"]
+def _d(vals, **kw):
+    out, r = P(pd.Series(vals), **kw)
+    return [None if pd.isna(x) else x.strftime("%Y-%m-%d %H:%M") for x in out], r
+got, r = _d(["2024-03-05", "03/07/2024", "Mar 9, 2024", "20240311", "1710288000", None])
+check("mixed representations parse to the right dates",
+      got == ["2024-03-05 00:00", "2024-03-07 00:00", "2024-03-09 00:00", "2024-03-11 00:00",
+              "2024-03-13 00:00", None], got)
+got, r = _d(["31.12.2024", "01.02.2025"])
+check("day-first order inferred from evidence", got[1] == "2025-02-01 00:00" and r["day_month_order"] == "day_first", (got, r))
+got, r = _d(["01/02/2025", "03/04/2025"])
+check("no evidence -> reported ambiguous", r["day_month_order"] == "ambiguous" and r["n_ambiguous_order"] == 2, r)
+got, r = _d(["01/02/2025"], dayfirst=True)
+check("dayfirst=True honoured when ambiguous", got == ["2025-02-01 00:00"], got)
+got, r = _d([1704067200000, 1704067200])
+check("epoch ms and s by magnitude", got == ["2024-01-01 00:00", "2024-01-01 00:00"], got)
+got, r = _d(["2024-01-01T10:00:00+02:00", "2024-01-01 09:00"])
+check("offsets to UTC, naive kept", got == ["2024-01-01 08:00", "2024-01-01 09:00"] and r["n_tz_converted"] == 1, (got, r))
+got, r = _d(["n/a", "2024-13-45"])
+check("garbage is counted, not guessed", got == [None, None] and r["n_unparseable"] == 2, r)
+try:
+    pre, _groups = preamble_for_code("x = gads_parse_dates(df['d'])")
+    check("model code calling gads_parse_dates gets it injected", "def gads_parse_dates" in pre)
+except Exception as e:  # noqa: BLE001
+    check("model code calling gads_parse_dates gets it injected", False, e)
+
 print(f"\n{'ALL PASS' if not failures else f'{len(failures)} FAILURE(S): ' + ', '.join(failures)}")
 sys.exit(1 if failures else 0)

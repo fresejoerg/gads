@@ -154,15 +154,10 @@ def gads_assess_table_quality(tables, table_profiles=None):
     import re
     import pandas as pd
 
-    nonneg_hints = ("count", "sent", "minutes", "seconds", "duration", "qty", "quantity",
-                    "price", "amount", "revenue", "age", "num_", "n_")
-    date_patterns = {
-        "iso_date": r"^\d{4}-\d{2}-\d{2}$",
-        "iso_datetime": r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}",
-        "us_slash": r"^\d{1,2}/\d{1,2}/\d{4}$",
-        "month_name": r"^[A-Za-z]{3,9} \d{1,2}, \d{4}$",
-        "epoch_seconds": r"^\d{9,10}$",
-    }
+    # Generic words for quantities that cannot be negative (counts, sizes, durations, money).
+    nonneg_hints = ("count", "qty", "quantity", "num_", "n_", "number", "total",
+                    "duration", "seconds", "minutes", "hours", "days", "age",
+                    "price", "amount", "revenue", "cost", "size", "length", "weight")
     per_table, issues = {}, []
     for tname, t in tables.items():
         prof = (table_profiles or {}).get(tname)
@@ -189,13 +184,19 @@ def gads_assess_table_quality(tables, table_profiles=None):
                                    "n_rows": int(decorated.sum()),
                                    "examples": vals[numeric_like][decorated].unique()[:5].tolist()})
                 continue
-            fmt_hits = {name: int(vals.str.match(p).sum()) for name, p in date_patterns.items()}
-            fmt_hits = {k: v for k, v in fmt_hits.items() if v}
-            if sum(fmt_hits.values()) >= 0.8 * len(vals):
-                if len(fmt_hits) > 1:
-                    issues.append({"table": tname, "column": str(col),
-                                   "issue": "mixed_date_formats", "formats": fmt_hits})
-                continue
+            # A date column: most values contain a digit and parse as dates.
+            if vals.str.contains(r"\d").mean() > 0.8:
+                _, dr = gads_parse_dates(s)
+                if dr["n_values"] and dr["n_parsed"] >= 0.8 * dr["n_values"]:
+                    if len(dr["formats"]) > 1:
+                        issues.append({"table": tname, "column": str(col),
+                                       "issue": "mixed_date_formats", "formats": dr["formats"],
+                                       "n_unparseable": dr["n_unparseable"]})
+                    if dr["day_month_order"] in ("ambiguous", "conflicting"):
+                        issues.append({"table": tname, "column": str(col),
+                                       "issue": f"{dr['day_month_order']}_day_month_order",
+                                       "n_rows": dr["n_ambiguous_order"]})
+                    continue
             n_distinct = vals.nunique()
             if n_distinct <= 50:
                 canon = vals.str.strip().str.lower()

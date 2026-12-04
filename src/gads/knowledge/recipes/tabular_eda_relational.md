@@ -1,6 +1,6 @@
 ---
 id: tabular_eda.relational.standard
-version: 1.0.0
+version: 1.1.0
 schema_version: 1
 author: gads-core
 
@@ -30,9 +30,9 @@ dag:
     intent: >
       Load EVERY tabular data file in the working directory (.csv, .tsv, .parquet, .feather,
       .xlsx; skip names starting with `transformed` or `gads_`) into a dict `tables` mapping
-      the FILE NAME (e.g. "users.csv") to its DataFrame. Read each file as-is on the FULL data
-      — do not sample, do not parse or clean columns yet (a price stored as "$20.00" must stay
-      visible to the quality step). Bind `n_data_files` = the number of such files found.
+      the FILE NAME (e.g. "customers.csv") to its DataFrame. Read each file as-is on the FULL data
+      — do not sample, do not parse or clean columns yet (an amount stored as text such as
+      "$1,299.00" must stay visible to the quality step). Bind `n_data_files` = the number of such files found.
       Profile each table separately: for every column the dtype, non-null count, null rate,
       number of unique values; for numeric columns min, max, mean, std, quartiles and skew;
       for others the most frequent values. Store `table_profiles` as {file name: profile} and
@@ -92,10 +92,11 @@ dag:
       For each table: duplicate rows, duplicated key values, constant or identifier-like
       columns, high-missing columns, and numeric outlier rates (1.5*IQR). Then look for the
       problems that hide in text columns: numbers stored as text with currency symbols or
-      thousands separators ("$20.00", "1,200"), category labels that differ only in case or
-      surrounding whitespace ("Pro" vs "pro " — report the distinct raw labels per canonical
-      label), date columns written in several formats (ISO dates, "MM/DD/YYYY", "Jan 28,
-      2026", epoch seconds — count each), and negative values in columns that count or
+      thousands separators ("$1,299.00", "4,500"), category labels that differ only in case or
+      surrounding whitespace ("North" vs "north " — report the distinct raw labels per canonical
+      label), date columns written in several formats or with an ambiguous day/month order — call
+      `parsed, report = gads_parse_dates(table[col])` (already defined; it handles ISO,
+      day- or month-first, month names, compact and Unix-epoch values) and use its report, and negative values in columns that count or
       measure something. Also run cross-table checks using `relationships`: orphaned keys,
       and dates that are out of order between related tables (e.g. a child record dated
       before its parent was created). Put the text-format and cross-table findings in
@@ -137,11 +138,11 @@ dag:
     intent: >
       Build ONE analysis table `joined` at an explicit grain, without losing or duplicating
       rows. Choose the grain: normally the largest table that references another (the fact
-      table, e.g. one row per event); state it in `join_grain` (the file name). Attach each
+      table, e.g. one row per order line); state it in `join_grain` (the file name). Attach each
       PARENT of the grain with a LEFT join on the key (normalize the key on both sides with
       strip + upper first, and make sure the parent is unique on it). A table that is ANOTHER
-      1:N child of the same parent (a sibling of the grain, e.g. subscriptions next to
-      events, both per user) must first be AGGREGATED to one row per key — e.g. its row
+      1:N child of the same parent (a sibling of the grain, e.g. payments next to
+      order lines, both per customer) must first be AGGREGATED to one row per key — e.g. its row
       count, numeric means, the most frequent label — and only then joined. Never join two
       sibling tables directly and never drop or deduplicate rows to make a join fit.
       Record every step in `join_log` as dicts with step, rows_before, rows_after. Bind
@@ -165,10 +166,12 @@ dag:
     intent: >
       Analyse relationships ACROSS tables on `joined`. Coerce the columns you use to proper
       types in a COPY (strip currency symbols and thousands separators, normalize label case
-      and whitespace, parse each date format) — do not modify `tables`. Compute a correlation
+      and whitespace, parse dates with `gads_parse_dates(series)[0]`, never with one fixed
+      `format=`) — do not modify `tables`. Compute a correlation
       matrix over the numeric columns (Spearman) and flag pairs above 0.8 in `correlations`.
       Then compare the grain's measures across attributes that come from OTHER tables (e.g.
-      activity by acquisition channel or by plan, entities with vs. without a related record).
+      a measure of the grain by an attribute of its parent, entities with vs. without a
+      related record).
       Save every figure with `plt.savefig("<name>.png")`, collect the names in
       `cross_figures` and bind `n_cross_figures = len(cross_figures)`.
     depends_on: [build_joined_view]
