@@ -108,7 +108,9 @@ ssh root@gads 'cd /opt/GADS && export GADS_COMMIT=$(git rev-parse --short HEAD) 
 
 The push only updates the files; nothing restarts until the `compose up`. Never edit files
 in `/opt/GADS` by hand: a dirty tree makes the push fail. `git pull` from Codeberg on the
-server still works as a fallback (its `origin` is unchanged).
+server still works as a fallback (its `origin` is unchanged), and so does `git pull github main`:
+Codeberg push-mirrors to `https://github.com/fresejoerg/gads` (remote `github` on the server,
+read-only). The mirror only updates when Codeberg is up, so the direct push stays the primary route.
 
 A restart abandons runs in flight (the workflow is an in-process task); deploy when idle.
 
