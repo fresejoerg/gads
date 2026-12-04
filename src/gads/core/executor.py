@@ -875,6 +875,13 @@ class ExecutionManager:
         # rebind a variable it declares in its own `produces`; silently rebinding someone
         # else's output is a contract violation (see check_state_drift).
         self.protected_state: Dict[str, str] = {}
+        # The same rule applied INSIDE containers: the shallow signature of a dict of
+        # DataFrames is just "dict|len=3", so a failed attempt that de-duplicated one of the
+        # frames in place went unseen and the native fallback computed on it (local run
+        # 90ce8855: `tables['subscriptions.csv']` 385 -> 277 rows). Recorded by a kernel
+        # probe at the start of the next run_task, before any later code runs.
+        self.protected_deep: Dict[str, str] = {}
+        self._pending_deep: List[str] = []
 
     @staticmethod
     def _signature(var_info: Any) -> str:
@@ -895,6 +902,74 @@ class ExecutionManager:
             info = self.authoritative_state.get(name)
             if info is not None:
                 self.protected_state[name] = self._signature(info)
+            pending = self.__dict__.setdefault("_pending_deep", [])
+            if name not in pending:
+                pending.append(name)
+
+    # Kernel-side structural fingerprint: type and shape, recursing into dict / list /
+    # tuple values (keys included, bounded depth and width). Shapes only, never values,
+    # so it flags exactly what the shallow signature flags (rows or columns added or
+    # dropped, a binding swapped) but also when it happens inside a container.
+    _DEEP_PROBE = r"""
+def __gads_fp(_v, _d=0):
+    _t = type(_v).__name__
+    _sh = getattr(_v, "shape", None)
+    if _sh is not None and not callable(_sh):
+        try:
+            return _t + str(tuple(int(_x) for _x in _sh))
+        except Exception:
+            return _t
+    if _d >= 3:
+        return _t
+    if isinstance(_v, dict):
+        _items = list(_v.items())[:200]
+        return _t + "{" + ",".join(str(_k)[:60] + ":" + __gads_fp(_x, _d + 1) for _k, _x in _items) + (",…" if len(_v) > 200 else "") + "}"
+    if isinstance(_v, (list, tuple)):
+        if any(getattr(_x, "shape", None) is not None or isinstance(_x, (dict, list, tuple)) for _x in _v[:200]):
+            return _t + "[" + ",".join(__gads_fp(_x, _d + 1) for _x in _v[:200]) + "]"
+        return _t + "[len=" + str(len(_v)) + "]"
+    return _t
+import json as __gads_json
+print("GADS_DEEP_FP:" + __gads_json.dumps({_n: __gads_fp(globals()[_n]) for _n in __GADS_NAMES__ if _n in globals()}))
+del __gads_fp
+"""
+
+    async def _deep_fingerprints(self, names, project_id, session_id) -> Dict[str, str]:
+        """Structural fingerprints of kernel variables. Fail-open: {} on any error."""
+        if not names:
+            return {}
+        try:
+            res = await asyncio.wait_for(self.sandbox.execute(
+                self._DEEP_PROBE.replace("__GADS_NAMES__", repr(list(names))),
+                project_id=project_id, session_id=session_id), timeout=30.0)
+            line = next((ln for ln in (res.stdout or "").splitlines()
+                         if ln.startswith("GADS_DEEP_FP:")), None)
+            return json.loads(line.split(":", 1)[1]) if line else {}
+        except Exception:
+            return {}
+
+    async def freeze_pending_state(self, project_id, session_id) -> None:
+        """Record deep fingerprints of outputs frozen since the last call."""
+        names, self._pending_deep = getattr(self, "_pending_deep", []), []
+        fps = await self._deep_fingerprints(names, project_id, session_id)
+        self.__dict__.setdefault("protected_deep", {}).update(fps)
+
+    async def check_deep_drift(self, own_produces, project_id, session_id) -> list:
+        """check_state_drift's rule applied inside containers (see protected_deep)."""
+        declared = set(own_produces or [])
+        protected = getattr(self, "protected_deep", {})
+        names = [n for n in protected if n not in declared]
+        if not names:
+            return []
+        now = await self._deep_fingerprints(names, project_id, session_id)
+        drifted = []
+        for n in names:
+            if n in now and now[n] != protected[n]:
+                before, after = protected[n], now[n]
+                if len(before) + len(after) > 400:
+                    before, after = before[:200] + "…", after[:200] + "…"
+                drifted.append(f"`{n}` changed inside: {before} -> {after}")
+        return drifted
 
     async def _missing_outputs(self, names, kernel_state, project_id, session_id) -> list:
         """Declared outputs not bound in the kernel after a successful execution.
@@ -984,6 +1059,10 @@ class ExecutionManager:
         Runs the full loop with State Introspection. 
         Does NOT handle DB persistence (caller must do that).
         """
+        # Upstream outputs completed since the last task: fingerprint them now, before
+        # this task's code can touch them (see protected_deep).
+        if getattr(self, "_pending_deep", None):
+            await self.freeze_pending_state(project_id, session_id)
         # Adaptive retry policy: keep retrying (up to `max_attempts`) as long as each
         # failure is for a DIFFERENT reason — evidence the model is self-correcting on the
         # accumulated error feedback. Stop as soon as the SAME reason recurs: a repeated
@@ -1366,6 +1445,8 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     # data (see check_state_drift).
                     _own = list((contract or {}).get("required_variables") or [])
                     _drift = self.check_state_drift(_own)
+                    if not _drift and getattr(self, "protected_deep", None):
+                        _drift = await self.check_deep_drift(_own, project_id, session_id)
                     if _drift:
                         _msg = ("Contract violation: this step modified variables produced by "
                                 "EARLIER steps that it does not declare as its own outputs — "
@@ -1591,6 +1672,8 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
             # numbers; failing the node is strictly better.
             _own_fb = list((contract or {}).get("required_variables") or [])
             _fb_drift = self.check_state_drift(_own_fb)
+            if not _fb_drift and getattr(self, "protected_deep", None):
+                _fb_drift = await self.check_deep_drift(_own_fb, project_id, session_id)
             if _fb_drift:
                 print(f"    [Executor] 🚫 Refusing native fallback '{fallback_native}': upstream "
                       f"state was modified by the failed attempts ({'; '.join(_fb_drift)}). "
