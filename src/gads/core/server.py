@@ -1420,16 +1420,19 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         # 0. SYNC GROUND TRUTH
         print(f"  [Workflow] Grounding session state...", flush=True)
         workspace_dir = f"{WORKSPACE_ROOT}/{project_id}"
+        # Everything in the workspace now: the BASELINE for "files this step created" (the
+        # post-step scan registers only names not in it). It must keep earlier stages'
+        # outputs, or stage n re-registers stage n-1's figures as its own (approach_docs/042).
         current_files_meta = _get_recursive_files(workspace_dir)
         # The workflow's view of the DATA: never the stage records, and from stage 2 on
         # never an earlier stage's outputs (those reach this stage as context, below).
-        current_files_meta = [f for f in current_files_meta
-                              if not f["name"].startswith(_stages.STAGES_DIR + "/")]
+        data_files_meta = [f for f in current_files_meta
+                           if not f["name"].startswith(_stages.STAGES_DIR + "/")]
         earlier_stages_ctx = ""
         if stage_no > 1:
             _earlier_out = _stages.earlier_outputs(workspace_dir, stage_no)
-            current_files_meta = [f for f in current_files_meta
-                                  if f["name"] not in _earlier_out and not _stages.is_run_file(f["name"])]
+            data_files_meta = [f for f in data_files_meta
+                               if f["name"] not in _earlier_out and not _stages.is_run_file(f["name"])]
             earlier_stages_ctx = _stages.earlier_stages_context(workspace_dir, stage_no)
 
         def _follow_earlier_stages(_r):
@@ -1490,7 +1493,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         planner_files = []
         detected_schemas = {}
         PROFILABLE_EXTS = (".csv", ".parquet", ".xlsx", ".xls", ".json", ".txt", ".md", ".log")
-        for f in current_files_meta:
+        for f in data_files_meta:
             columns_dtypes = None
             if any(f["name"].endswith(ext) for ext in PROFILABLE_EXTS):
                 columns_dtypes = await _probe_file_schema(executor, project_id, f["name"])
@@ -1671,7 +1674,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             except Exception as e:
                 print(f"  [SpecDrafter] Failed: {e}. Writing minimal spec and continuing.", flush=True)
                 # Fallback: write minimal spec so workflow_spec.md always exists
-                minimal_spec = f"---\nname: \"{objective[:60]}\"\ndatasets: {json.dumps([f['name'] for f in current_files_meta])}\n---\n\n{objective}\n"
+                minimal_spec = f"---\nname: \"{objective[:60]}\"\ndatasets: {json.dumps([f['name'] for f in data_files_meta])}\n---\n\n{objective}\n"
                 try:
                     workflow_spec_path.write_text(minimal_spec, encoding="utf-8")
                 except Exception:
@@ -2480,7 +2483,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                             objective=objective,
                             proposed_steps=planner_res.content.steps,
                             knowledge_report=knowledge_report,
-                            available_files=[f["name"] for f in current_files_meta]
+                            available_files=[f["name"] for f in current_files_meta
+                                             if not f["name"].startswith(_stages.STAGES_DIR + "/")]
                         ))
                         plan_critique = pc_res.content
                         span.end(output=plan_critique.model_dump())
@@ -2974,7 +2978,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             # 3. Handle Success
                             # ORCHESTRATOR-SIDE INTROSPECTION (No Hallucinations)
                             new_files_after = _get_recursive_files(workspace_dir)
-                            new_names = set([f["name"] for f in new_files_after]) - set([f["name"] for f in current_files_meta])
+                            new_names = set([f["name"] for f in new_files_after]) - set([f["name"] for f in current_files_meta]) - {_n for _n in (f["name"] for f in new_files_after) if _n.startswith("stages/")}
 
                             artifact_summaries = []
                             for nf in new_names:
@@ -3074,7 +3078,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                                 session.add(project)
                                 session.commit()
 
-                            new_files_names = set([f["name"] for f in files_after]) - set([f["name"] for f in current_files_meta])
+                            new_files_names = set([f["name"] for f in files_after]) - set([f["name"] for f in current_files_meta]) - {_n for _n in (f["name"] for f in files_after) if _n.startswith("stages/")}
                             
                             has_explicit_plots = any(
                                 (nf.lower().endswith(".html") and nf != "final_dashboard.html")
