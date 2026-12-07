@@ -162,7 +162,8 @@ def evaluate(rec: RunRecord, include_benchmark: bool = True) -> Dict[str, Any]:
     bdir = bench.find_benchmark(rec.spec_filename) if include_benchmark else None
     if bdir is not None and not in_progress:
         expected = json.loads((bdir / "expected.json").read_text())
-        sections = bench.score_sections(expected, rec.workspace)
+        sections = bench.score_sections(expected, rec.run_dir or rec.workspace,
+                                        artifact_dirs=[rec.workspace])
         bchecks = [c for cs in sections.values() for c in cs]
         n_ok = sum(ok for _, ok, _ in bchecks)
         bench_block = {
@@ -256,15 +257,27 @@ def _critique_verdict(critique_tasks) -> Dict[str, Any]:
             "critique_warnings": rj.get("n_warnings", 0)}
 
 
-def evaluate_run(project_id, include_benchmark: bool = True) -> Dict[str, Any]:
-    return evaluate(load_run(project_id), include_benchmark=include_benchmark)
+def evaluate_run(project_id, include_benchmark: bool = True,
+                 stage: Optional[int] = None) -> Dict[str, Any]:
+    rec = load_run(project_id, stage=stage)
+    ev = evaluate(rec, include_benchmark=include_benchmark)
+    if rec.n_stages > 1 or rec.stage_no > 1:
+        ev["stage_no"] = rec.stage_no
+        ev["instruction_id"] = rec.instruction_id
+    return ev
+
+
+def scorecard_name(project_id: str, stage_no: Optional[int] = None) -> str:
+    """Stage 1 (and every single-stage run) keeps `<project>.json`; later stages get
+    `<project>__s<n>.json` (approach_docs/042)."""
+    return f"{project_id}.json" if not stage_no or stage_no <= 1 else f"{project_id}__s{stage_no}.json"
 
 
 def write_scorecard(ev: Dict[str, Any], out_dir: Path = EVALS_DIR) -> Path:
     """Write the card, unless only the `scored` stamp would change: the files are in git,
     and a re-score that finds nothing new must not rewrite every tracked file."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{ev['project_id']}.json"
+    path = out_dir / scorecard_name(ev["project_id"], ev.get("stage_no"))
     if path.exists():
         try:
             old = json.loads(path.read_text())
@@ -279,11 +292,11 @@ def write_scorecard(ev: Dict[str, Any], out_dir: Path = EVALS_DIR) -> Path:
     return path
 
 
-def score_and_write(project_id) -> Optional[Path]:
+def score_and_write(project_id, stage: Optional[int] = None) -> Optional[Path]:
     """The pipeline hook: evaluate one run and write its scorecard. Never raises: the
     scorecard is measurement and must not be able to fail or delay a workflow."""
     try:
-        ev = evaluate_run(project_id)
+        ev = evaluate_run(project_id, stage=stage)
         path = write_scorecard(ev)
         print(f"  [Eval] {ev['verdict'].upper()} | critical {ev['critical'][PASS]}/"
               f"{sum(ev['critical'].values())} | {path}", flush=True)

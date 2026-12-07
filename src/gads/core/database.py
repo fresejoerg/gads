@@ -68,6 +68,10 @@ def migrate_tenancy():
             "ALTER TABLE project ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES gads_user(id)"))
         session.execute(text("CREATE INDEX IF NOT EXISTS ix_project_owner_id ON project (owner_id)"))
         session.execute(text("ALTER TABLE project ADD COLUMN IF NOT EXISTS sandbox_backend VARCHAR"))
+        # Project stages (approach_docs/042).
+        session.execute(text("ALTER TABLE instruction ADD COLUMN IF NOT EXISTS kind VARCHAR"))
+        session.execute(text("ALTER TABLE instruction ADD COLUMN IF NOT EXISTS stage_no INTEGER"))
+        session.execute(text("ALTER TABLE instruction ADD COLUMN IF NOT EXISTS links_json JSON"))
         n = session.execute(text("UPDATE project SET owner_id = :aid WHERE owner_id IS NULL")
                          .bindparams(aid=admin.id)).rowcount
         session.commit()

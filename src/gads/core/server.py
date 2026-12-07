@@ -669,25 +669,35 @@ async def manual_cleanup():
     return {"status": "success", "removed_projects": count}
 
 @app.get("/projects/{project_id}/trace")
-def get_run_trace(project_id: uuid.UUID, fresh: bool = False):
+def get_run_trace(project_id: uuid.UUID, fresh: bool = False, stage: Optional[int] = None):
     """One run's end-to-end trace (Postgres + MLflow + scorecard + attempt capture), joined
     per step for the UI's RUN TRACE view. Read-only; a sync handler, so FastAPI runs it in
     the threadpool and the MLflow fetch never blocks the event loop."""
     from gads.core import run_trace
     try:
-        return run_trace.build_trace(project_id, fresh=fresh)
+        return run_trace.build_trace(project_id, fresh=fresh, stage=stage)
     except LookupError:
         raise HTTPException(status_code=404, detail="Project not found")
 
 
 @app.get("/projects/{project_id}/trace/calls/{span_id}")
-def get_run_trace_call(project_id: uuid.UUID, span_id: str):
+def get_run_trace_call(project_id: uuid.UUID, span_id: str, stage: Optional[int] = None):
     """Prompt + response of one model call in the run's MLflow trace (loaded on demand)."""
     from gads.core import run_trace
-    msg = run_trace.call_messages(str(project_id), span_id)
+    msg = run_trace.call_messages(str(project_id), span_id, stage=stage)
     if msg is None:
         raise HTTPException(status_code=404, detail="Call not found in the run's MLflow trace")
     return msg
+
+
+@app.get("/projects/{project_id}/stages")
+def get_project_stages(project_id: uuid.UUID):
+    """The project's stages (approach_docs/042): number, instruction, status, recipe, links."""
+    from gads.core import stages as _stages
+    with Session(engine) as s:
+        if s.get(Project, project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+    return {"stages": _stages.stage_list(project_id)}
 
 
 @app.get("/projects/{project_id}/kernel")
@@ -798,7 +808,7 @@ async def create_followup(project_id: uuid.UUID, req: FollowUpRequest,
             session.add(project)
             session.commit()
 
-        instruction = Instruction(project_id=project_id, content=objective)
+        instruction = Instruction(project_id=project_id, content=objective, kind="followup")
         session.add(instruction)
         session.commit()
         session.refresh(instruction)
@@ -1174,7 +1184,8 @@ def _compute_prompt_version() -> str:
                 h.update(f.read_bytes())
     return h.hexdigest()[:12]
 
-def _finalize_workflow_trace(trace, project_id: uuid.UUID, prompt_version: str, recipe_id: Optional[str] = None):
+def _finalize_workflow_trace(trace, project_id: uuid.UUID, prompt_version: str, recipe_id: Optional[str] = None,
+                             instruction_id: Optional[uuid.UUID] = None):
     """Write outcome labels at the single workflow exit point (telemetry plan 010, Phase 1d).
 
     Runs in the workflow's `finally` block so success, failure (_mark_workflow_failed)
@@ -1182,7 +1193,10 @@ def _finalize_workflow_trace(trace, project_id: uuid.UUID, prompt_version: str, 
     """
     with Session(engine) as s:
         proj = s.get(Project, project_id)
-        tasks = s.exec(select(Task).where(Task.project_id == project_id)).all()
+        _q = select(Task).where(Task.project_id == project_id)
+        if instruction_id:
+            _q = _q.where(Task.instruction_id == instruction_id)
+        tasks = s.exec(_q).all()
 
     outcome = "completed"
     if proj and proj.narrative:
@@ -1221,12 +1235,28 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
     # Cached process-wide, so only the first workflow after a restart pays for it.
     engine_id = await asyncio.to_thread(get_engine_id, True)
 
-    # 1. Create the run's root span (core/tracing.py); its trace id is the project UUID.
+    # 0. STAGE (approach_docs/042): number this launch within the project, archive the
+    # previous stage's run-level files, and start its record. Fail-open ({} on any problem).
+    from gads.core import stages as _stages
+    stage_info = (await asyncio.to_thread(_stages.begin_stage, project_id, instruction_id)
+                  if instruction_id else {})
+    stage_no = int(stage_info.get("stage_no") or 1)
+    # Every task query below is scoped to THIS launch: a project can hold several stages
+    # (and follow-ups), and their tasks must never mix into this run's plan, report, dial
+    # record or failure count. Launches without an instruction (legacy callers) see all tasks.
+    from sqlalchemy import true as _sa_true
+    _wf_scope = (Task.instruction_id == instruction_id) if instruction_id else _sa_true()
+
+    # 1. Create the run's root span (core/tracing.py). Its trace id is the project UUID for
+    # stage 1 (so every run from before stages still joins) and the instruction UUID for a
+    # later stage, so two stages never share one trace.
     trace = tracing.start_trace(
-        project_id,
+        project_id if stage_no <= 1 else instruction_id,
         "Project Workflow",
         metadata={"objective": objective, "prompt_version": prompt_version,
-                  "engine_id": engine_id},
+                  "engine_id": engine_id, "project_id": str(project_id),
+                  "stage_no": stage_no,
+                  **({"instruction_id": str(instruction_id)} if instruction_id else {})},
     )
 
     # Stamp the engine on the PROJECT row immediately. The dial ledger also records it,
@@ -1295,6 +1325,16 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         print(f"  [Workflow] Grounding session state...", flush=True)
         workspace_dir = f"{WORKSPACE_ROOT}/{project_id}"
         current_files_meta = _get_recursive_files(workspace_dir)
+        # The workflow's view of the DATA: never the stage records, and from stage 2 on
+        # never an earlier stage's outputs (those reach this stage as context, below).
+        current_files_meta = [f for f in current_files_meta
+                              if not f["name"].startswith(_stages.STAGES_DIR + "/")]
+        earlier_stages_ctx = ""
+        if stage_no > 1:
+            _earlier_out = _stages.earlier_outputs(workspace_dir, stage_no)
+            current_files_meta = [f for f in current_files_meta
+                                  if f["name"] not in _earlier_out and not _stages.is_run_file(f["name"])]
+            earlier_stages_ctx = _stages.earlier_stages_context(workspace_dir, stage_no)
 
         # Check sandbox health instead of full execute to avoid heavy state introspection hangs
         try:
@@ -1394,6 +1434,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             else:
                 files_schema_lines.append(f"'{f.name}' ({f.size_mb:.2f} MB)")
         files_schema_str = "\n".join(files_schema_lines) if files_schema_lines else "None"
+        if earlier_stages_ctx:
+            files_schema_str += "\n\n" + earlier_stages_ctx
 
         workflow_spec_path = Path(workspace_dir) / "workflow_spec.md"
         spec_hints: Dict[str, Any] = {}
@@ -1951,7 +1993,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         else:
             # sample_rows is already present (e.g. set via fast_mode or explicitly in spec)
             with Session(engine) as session:
-                existing_sampler = session.exec(select(Task).where(Task.project_id == project_id, Task.assigned_to == "DataSampler")).first()
+                existing_sampler = session.exec(select(Task).where(Task.project_id == project_id, _wf_scope, Task.assigned_to == "DataSampler")).first()
                 if not existing_sampler:
                     val = spec_hints["sample_rows"]
                     sampler_task = Task(
@@ -2211,7 +2253,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     try:
                         planner = DataSciencePlanner(model=planner_model)
                         planner_res = await planner.run(PlannerInput(
-                            objective=formalized_objective,
+                            objective=(formalized_objective + ("\n\n" + earlier_stages_ctx
+                                                               if earlier_stages_ctx else "")),
                             available_models_hierarchy=hierarchy,
                             available_files=planner_files,
                             knowledge_report=knowledge_report,
@@ -2363,7 +2406,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                             session.add(proj)
                             
                         # Also mark all current workflow attempts as failed to clear the UI
-                        statement = select(Task).where(Task.project_id == project_id, Task.status == "running")
+                        statement = select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "running")
                         running_tasks = session.exec(statement).all()
                         for rt in running_tasks:
                             rt.status = "failed"
@@ -2545,9 +2588,11 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         bodies = "\n\n".join(f"#### {s.id}\n{s.content}" for s in loaded_skills)
                         skills_ctx = f"### LOADED SKILL GUIDANCE\n{bodies}"
                         print(f"    [Workflow] Applied skills: {[s.id for s in loaded_skills]}", flush=True)
+                    if earlier_stages_ctx:
+                        skills_ctx = (earlier_stages_ctx + "\n\n" + skills_ctx) if skills_ctx else earlier_stages_ctx
 
                     # 4.1 CONTEXT HARDENING: SLIDING WINDOW & INTROSPECTION
-                    all_tasks = session.exec(select(Task).where(Task.project_id == project_id).order_by(Task.created_at.asc())).all()
+                    all_tasks = session.exec(select(Task).where(Task.project_id == project_id, _wf_scope).order_by(Task.created_at.asc())).all()
                     current_task_idx = next((idx for idx, t in enumerate(all_tasks) if t.id == task_id), -1)
                     context = HistoryRenderer.build_coder_context(all_tasks, current_task_idx)
 
@@ -2600,7 +2645,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             _req_vars = (_cur.postcondition_json or {}).get("required_variables", []) if _cur else []
                             _prior = _rs.exec(
                                 select(Task).where(
-                                    Task.project_id == project_id,
+                                    Task.project_id == project_id, _wf_scope,
                                     Task.description == desc,
                                     Task.status == "completed",
                                     Task.id != task_id,
@@ -3210,7 +3255,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     span = trace.span(name=f"Synthesis Attempt {workflow_attempt}")
                     trace_context.get().update({"agent_name": "Synthesizer", "task_id": str(synth_task.id), "parent_span_id": span.id, "stage": "Synthesis", "attempt": workflow_attempt, "escalation_count": None})
 
-                    all_tasks = session.exec(select(Task).where(Task.project_id == project_id)).all()
+                    all_tasks = session.exec(select(Task).where(Task.project_id == project_id, _wf_scope)).all()
                     # Current attempt only, with short step labels: the full log (every task of
                     # every attempt, each with its whole recipe intent) grew with every replan and
                     # overflowed a 55k local context (run 9d4a82be). Per-step evidence reaches the
@@ -3310,7 +3355,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 # with the Synthesizer's notes merged in, so the Critique can catch a step
                 # that was left without a write-up.
                 _preview_sections = build_report_sections(
-                    list(session.exec(select(Task).where(Task.project_id == project_id)).all()))
+                    list(session.exec(select(Task).where(Task.project_id == project_id, _wf_scope)).all()))
                 apply_report_section_notes(_preview_sections, final_synth.section_notes)
 
                 dashboard_md = distill_dashboard_to_markdown(
@@ -3325,7 +3370,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             # (superseded attempts and the follow-up lane would contradict the facts).
             final_exec_failed = bool(failed_tasks or pending_tasks)
             with Session(engine) as session:
-                _crit_all = session.exec(select(Task).where(Task.project_id == project_id)).all()
+                _crit_all = session.exec(select(Task).where(Task.project_id == project_id, _wf_scope)).all()
                 _order = {str(i): n for n, i in enumerate(task_ids)}
                 _crit_attempt = sorted((t for t in _crit_all if str(t.id) in _order),
                                        key=lambda t: _order[str(t.id)])
@@ -3434,7 +3479,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
         if not workflow_succeeded or final_exec_failed:
             with Session(engine) as session:
                 leftover = session.exec(
-                    select(Task).where(Task.project_id == project_id, Task.status == "pending")
+                    select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "pending")
                 ).all()
                 for _t in leftover:
                     _t.status = "failed"
@@ -3454,7 +3499,10 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             session.add(reporting_task)
             session.commit()
 
-            artifacts = session.exec(select(Artifact).where(Artifact.project_id == project_id)).all()
+            # This stage's artifacts only (approach_docs/042).
+            from gads.core.stages import stage_tasks as _stage_tasks, stage_artifacts as _stage_artifacts
+            artifacts = _stage_artifacts(session, project_id,
+                                         _stage_tasks(session, project_id, instruction_id), instruction_id)
             filtered_artifacts = [a for a in artifacts if not any(r.lower() in a.description.lower() for r in (redundant_plots or []))]
 
             create_master_reports(
@@ -3463,13 +3511,14 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 takeaways=final_synth.key_takeaways if final_synth else ["No takeaways."],
                 artifacts=filtered_artifacts,
                 artifact_insights=final_synth.artifact_insights if final_synth else [],
-                section_notes=final_synth.section_notes if final_synth else []
+                section_notes=final_synth.section_notes if final_synth else [],
+                instruction_id=instruction_id,
             )
 
             # Export code bundle: .py script and .ipynb notebook
             try:
-                py_path = export_python_script(project_id, workspace_dir)
-                nb_path = export_notebook(project_id, workspace_dir)
+                py_path = export_python_script(project_id, workspace_dir, instruction_id)
+                nb_path = export_notebook(project_id, workspace_dir, instruction_id)
                 print(f"  [Reporting] Exported code bundle: {os.path.basename(py_path)}, {os.path.basename(nb_path)}", flush=True)
             except Exception as e:
                 print(f"  [Reporting] Warning: Code bundle export failed: {e}", flush=True)
@@ -3508,14 +3557,14 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             _advisory_agents = ("CompletenessVerifier",)
             failed_count = len([
                 t for t in session.exec(
-                    select(Task).where(Task.project_id == project_id, Task.status == "failed")
+                    select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "failed")
                 ).all()
                 if t.assigned_to not in _advisory_agents
             ])
             # pass@model vs pass@model+fallback (approach_docs/019): one implementation,
             # shared with the run scorecard (gads.eval). See dial.node_attribution.
             _attr = node_attribution(session.exec(
-                select(Task).where(Task.project_id == project_id,
+                select(Task).where(Task.project_id == project_id, _wf_scope,
                                    Task.status.in_(["completed", "failed"]))
                 .order_by(Task.created_at)
             ).all())
@@ -3536,7 +3585,11 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
 
             append_ledger({
                 "project_id": str(project_id),
-                "spec": ((proj.last_state_json or {}).get("spec_filename") if proj else None),
+                # Project stages (approach_docs/042): one row per stage, never per project.
+                **({"stage_no": stage_no, "instruction_id": str(instruction_id)}
+                   if stage_no > 1 or stage_info.get("earlier") else {}),
+                "spec": ((proj.last_state_json or {}).get("spec_filename")
+                         if proj and stage_no <= 1 else None),
                 "recipe_id": (dial_info or {}).get("recipe_id"),
                 "rung": (dial_info or {}).get("rung"),
                 "task_rungs": (dial_info or {}).get("task_rungs"),
@@ -3585,14 +3638,35 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             _mark_workflow_failed(session, project_id, _reason)
     finally:
         from gads.core.llm import trace_context
+        _ctx = {}
         try:
             _ctx = trace_context.get() or {}
-            _finalize_workflow_trace(trace, project_id, prompt_version, recipe_id=_ctx.get("recipe_id"))
+            _finalize_workflow_trace(trace, project_id, prompt_version, recipe_id=_ctx.get("recipe_id"),
+                                     instruction_id=instruction_id)
         except Exception as label_exc:
             print(f"  [Telemetry] Failed to label trace outcome: {label_exc}", flush=True)
         trace_context.reset(ctx_token)
         trace.end()
         tracing.flush()
+        # STAGE RECORD (approach_docs/042): outputs, outcome, metrics; copies this stage's
+        # run-level files into stages/<NN>_<slug>/. Before the scorecard, which reads it.
+        if stage_info:
+            try:
+                with Session(engine) as _ss:
+                    _p = _ss.get(Project, project_id)
+                    _narr = (_p.narrative or "") if _p else ""
+                    _nfail = len(_ss.exec(select(Task).where(
+                        Task.project_id == project_id, _wf_scope, Task.status == "failed",
+                        Task.assigned_to != "CompletenessVerifier")).all())
+                _status = ("cancelled" if "[CANCELLED]" in _narr else
+                           "halted" if "[HALTED]" in _narr else
+                           "failed" if _nfail else "completed")
+                _rid = (_ctx.get("recipe_id") if isinstance(_ctx, dict) else None)
+                _rec = registry.get_recipe(_rid) if _rid else None
+                await asyncio.to_thread(_stages.end_stage, project_id, instruction_id, _status,
+                                        _rid, list(getattr(_rec, "provides", None) or []))
+            except Exception as _st_exc:
+                print(f"  [Stages] stage record skipped: {type(_st_exc).__name__}: {_st_exc}", flush=True)
         # RUN SCORECARD (gads.eval): one code-only eval object per execution, written to
         # research/evals/<project_id>.json on EVERY exit path (completed, halted, cancelled,
         # fatal error), since the failed runs are the ones a scorecard matters most for.
@@ -3600,7 +3674,8 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
         # raises, and a scoring problem must not surface as a workflow error.
         try:
             from gads.eval.scorecard import score_and_write
-            await asyncio.to_thread(score_and_write, project_id)
+            await asyncio.to_thread(score_and_write, project_id,
+                                    stage_no if stage_info else None)
         except Exception as _eval_exc:
             # CancelledError (a BaseException) propagates: swallowing it here would turn a
             # task cancellation into a normal return. The CLI backfill covers that run.
@@ -3826,7 +3901,7 @@ async def launch_from_spec(req: SpecLaunchRequest, background_tasks: BackgroundT
         if meta.recipes:
             instruction_content += f"\\n\\n--- PREFERRED RECIPES ---\\nPlease prioritize the following recipes for this objective: {', '.join(meta.recipes)}"
             
-        instruction = Instruction(project_id=project.id, content=instruction_content)
+        instruction = Instruction(project_id=project.id, content=instruction_content, kind="stage")
         session.add(instruction)
         
         workspace_dir = f"{WORKSPACE_ROOT}/{project.id}"
@@ -4012,7 +4087,7 @@ async def create_project(req: ProjectCreateRequest, background_tasks: Background
         # Create Instruction record
         instr_id = None
         if req.objective.strip():
-            instruction = Instruction(project_id=project.id, content=req.objective)
+            instruction = Instruction(project_id=project.id, content=req.objective, kind="stage")
             session.add(instruction)
             session.commit()
             session.refresh(instruction)

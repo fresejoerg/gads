@@ -1,0 +1,236 @@
+"""Regression guard for project stages (approach_docs/042). No LLM, no sandbox.
+
+Runs against a SCRATCH Postgres database (`gads_stages_test`, wiped each run), never the
+research DB; workspaces live in a temp dir.
+
+    docker exec litellm_db psql -U llmuser -d gads -c "create database gads_stages_test"  # once
+    PYTHONPATH=src uv run python scripts/test_stages.py
+
+Covers: stage numbering; the previous stage's run-level files archived, the root cleared for
+the next stage (so stage 2 never reloads stage 1's workflow_spec.md); outputs recorded without
+data or run files; earlier outputs never treated as data; the EARLIER STAGES context; task and
+artifact scoping per stage (follow-ups belong to the stage they were made in); the run record
+and scorecard per stage; a project from before stages becomes stage 1 with a legacy record.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+ROOT = Path(__file__).resolve().parent.parent
+TMP = Path(tempfile.mkdtemp(prefix="gads_stages_"))
+WS_ROOT = TMP / "workspaces"
+WS_ROOT.mkdir()
+_real = os.environ.get("GADS_DATABASE_URL") or dotenv_values(ROOT / ".env").get("GADS_DATABASE_URL", "")
+if not _real:
+    sys.exit("GADS_DATABASE_URL not found (env or .env)")
+SCRATCH_URL = _real.rsplit("/", 1)[0] + "/gads_stages_test"
+assert SCRATCH_URL != _real
+os.environ.update({"GADS_DATABASE_URL": SCRATCH_URL, "GADS_WORKSPACE_ROOT": str(WS_ROOT),
+                   "GADS_OTEL_ENDPOINT": "", "GADS_DISTILL_CAPTURE": "false"})
+sys.path.insert(0, str(ROOT / "src"))
+
+from sqlmodel import SQLModel, Session  # noqa: E402
+
+from gads.core.database import engine, init_db  # noqa: E402
+from gads.core import models  # noqa: E402,F401
+from gads.core.models import Artifact, Instruction, Project, Task  # noqa: E402
+from gads.core import stages  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, label, detail=""):
+    print(f"  {'PASS' if cond else 'FAIL'}  {label}{('  — ' + str(detail)) if detail and not cond else ''}")
+    if not cond:
+        FAILS.append(label)
+
+
+assert "gads_stages_test" in str(engine.url), engine.url
+SQLModel.metadata.drop_all(engine)
+init_db()
+
+
+def write(ws, name, text="x"):
+    p = Path(ws) / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def new_project(name="p"):
+    with Session(engine) as s:
+        p = Project(name=name, objective="")
+        s.add(p); s.commit(); s.refresh(p)
+        ws = WS_ROOT / str(p.id)
+        ws.mkdir()
+        return p.id, ws
+
+
+def add_instruction(pid, content, kind="stage", at=None):
+    with Session(engine) as s:
+        i = Instruction(project_id=pid, content=content, kind=kind,
+                        created_at=at or datetime.now())
+        s.add(i); s.commit(); s.refresh(i)
+        return i.id
+
+
+def add_task(pid, iid, assigned_to, status="completed", result=None, node=None, at=None):
+    with Session(engine) as s:
+        t = Task(project_id=pid, instruction_id=iid, description=f"{assigned_to} task",
+                 assigned_to=assigned_to, status=status, result_json=result or {},
+                 postcondition_json={"recipe_node_id": node} if node else None,
+                 created_at=at or datetime.now())
+        s.add(t); s.commit(); s.refresh(t)
+        return t.id
+
+
+def init_task(pid, iid):
+    from gads.eval.record import INIT_TASK_PREFIX
+    with Session(engine) as s:
+        t = Task(project_id=pid, instruction_id=iid, description=INIT_TASK_PREFIX + " re-syncing kernel...",
+                 assigned_to="System", status="completed")
+        s.add(t); s.commit()
+
+
+print("1. two stages on one project")
+pid, ws = new_project("two stages")
+write(ws, "adult.csv", "a,b\n1,2\n")
+i1 = add_instruction(pid, "Do an exploratory data analysis of adult.csv")
+init_task(pid, i1)
+info1 = stages.begin_stage(pid, i1)
+check(info1.get("stage_no") == 1, "first launch is stage 1", info1)
+time.sleep(0.05)
+# stage 1 works: outputs + run-level files at the root
+write(ws, "eda_transformations.meta.json", '{"files": {"adult.csv": {}}}')
+write(ws, "figures/target.png", "png")
+for f in ("workflow_spec.md", "final_dashboard.html", "research_report.md", "workflow_execution.py"):
+    write(ws, f, f"stage1 {f}")
+write(ws, "metrics.json", json.dumps({"n_rows": 2}))
+write(ws, "applied_recipe_tabular_eda.descriptive.standard.md", "---\nversion: 1.1.1\n---\n")
+t1 = add_task(pid, i1, "local_model", node="recommend_transformations",
+              result={"artifact_files": ["eda_transformations.meta.json"]})
+with Session(engine) as s:
+    s.add(Artifact(project_id=pid, type="plot", description="target", agent_id="c",
+                   content_json={"task_id": str(t1)})); s.commit()
+stages.end_stage(pid, i1, "completed", recipe_id="tabular_eda.descriptive.standard",
+                 provides=[{"kind": "transformation_manifest", "file": "eda_transformations.meta.json",
+                            "description": "per-column decisions + split"}])
+r1 = stages.record_for_instruction(str(ws), i1)
+outs = {o["file"]: o for o in r1["outputs"]}
+check(set(outs) == {"eda_transformations.meta.json", "figures/target.png"},
+      "stage 1 outputs = the files it wrote, no data, no run files", sorted(outs))
+check(outs["eda_transformations.meta.json"]["kind"] == "transformation_manifest"
+      and outs["eda_transformations.meta.json"].get("produced_by") == "recommend_transformations",
+      "output kind and producing step recorded", outs.get("eda_transformations.meta.json"))
+check(r1["metrics"] == {"n_rows": 2} and r1["recipe_id"] == "tabular_eda.descriptive.standard",
+      "metrics and recipe recorded")
+check((ws / r1["dir"] / "final_dashboard.html").exists() and (ws / "final_dashboard.html").exists(),
+      "run files copied into the stage dir, still at the root for the UI")
+
+# a follow-up while stage 1 is the latest
+time.sleep(0.05)
+fu1 = add_instruction(pid, "plot age histogram", kind="followup")
+tf1 = add_task(pid, fu1, "FollowUp", result={"mode": "followup", "code": "x=1"})
+time.sleep(0.05)
+
+i2 = add_instruction(pid, "Train a classification model for the income class")
+init_task(pid, i2)
+info2 = stages.begin_stage(pid, i2)
+check(info2.get("stage_no") == 2, "second launch is stage 2", info2)
+check(not (ws / "workflow_spec.md").exists() and not (ws / "metrics.json").exists()
+      and not list(ws.glob("applied_recipe_*.md")),
+      "root cleared of stage 1's run files (stage 2 drafts its own spec)")
+r1 = stages.record_for_instruction(str(ws), i1)
+check(r1.get("archived") and (ws / r1["dir"] / "workflow_spec.md").read_text() == "stage1 workflow_spec.md",
+      "stage 1 archived with its own spec")
+check((ws / "adult.csv").exists() and (ws / "eda_transformations.meta.json").exists(),
+      "data and stage 1's outputs stay in the workspace")
+eo = stages.earlier_outputs(str(ws), 2)
+check("eda_transformations.meta.json" in eo and "adult.csv" not in eo,
+      "earlier outputs are not data; the dataset is", sorted(eo))
+ctx = stages.earlier_stages_context(str(ws), 2)
+check("Stage 1" in ctx and "eda_transformations.meta.json [transformation_manifest]" in ctx
+      and "per-column decisions" in ctx and "n_rows=2" in ctx,
+      "EARLIER STAGES context lists stage 1, its outputs and metrics", ctx[:400])
+check(stages.earlier_stages_context(str(ws), 1) == "", "no context for stage 1")
+
+time.sleep(0.05)
+t2 = add_task(pid, i2, "local_model", node="train", result={"code": "fit()"})
+with Session(engine) as s:
+    s.add(Artifact(project_id=pid, type="plot", description="roc", agent_id="c",
+                   content_json={"task_id": str(t2)})); s.commit()
+write(ws, "metrics.json", json.dumps({"roc_auc": 0.9}))
+write(ws, "final_dashboard.html", "stage2 dashboard")
+write(ws, "model.joblib", "m")
+stages.end_stage(pid, i2, "completed", recipe_id="binary_classification.tabular.standard")
+r2 = stages.record_for_instruction(str(ws), i2)
+check({o["file"] for o in r2["outputs"]} == {"model.joblib"}, "stage 2 outputs only its own",
+      [o["file"] for o in r2["outputs"]])
+
+print("\n2. task and artifact scoping")
+with Session(engine) as s:
+    st1 = {str(t.id) for t in stages.stage_tasks(s, pid, i1)}
+    st2 = {str(t.id) for t in stages.stage_tasks(s, pid, i2)}
+    latest = {str(t.id) for t in stages.stage_tasks(s, pid)}
+    a1 = stages.stage_artifacts(s, pid, stages.stage_tasks(s, pid, i1), i1)
+    a2 = stages.stage_artifacts(s, pid, stages.stage_tasks(s, pid, i2), i2)
+check(str(t1) in st1 and str(tf1) in st1 and str(t2) not in st1,
+      "stage 1 = its tasks + the follow-up made during it")
+check(str(t2) in st2 and str(t1) not in st2 and str(tf1) not in st2, "stage 2 = its own tasks")
+check(latest == st2, "no instruction given = the latest stage")
+check([a.description for a in a1] == ["target"] and [a.description for a in a2] == ["roc"],
+      "artifacts follow their task's stage")
+
+print("\n3. run record and scorecard per stage")
+from gads.eval.record import load_run  # noqa: E402
+from gads.eval.scorecard import scorecard_name  # noqa: E402
+rec1, rec2 = load_run(pid, stage=1), load_run(pid, stage=2)
+check(rec1.stage_no == 1 and rec2.stage_no == 2 and rec2.n_stages == 2, "stage numbers on the record")
+check(rec1.metrics_json() == {"n_rows": 2} and rec2.metrics_json() == {"roc_auc": 0.9},
+      "metrics.json read from the right stage", (rec1.metrics_json(), rec2.metrics_json()))
+check(rec1.applied_recipe_version() == "1.1.1", "stage 1's applied recipe found in its dir")
+check(rec1.workspace_file("adult.csv") is not None, "data still read from the root")
+check({t.task_id if hasattr(t, "task_id") else t.id for t in rec2.tasks}.isdisjoint(
+      {t.task_id if hasattr(t, "task_id") else t.id for t in rec1.tasks}), "tasks do not overlap")
+check(scorecard_name("P", 1) == "P.json" and scorecard_name("P", 2) == "P__s2.json"
+      and scorecard_name("P", None) == "P.json", "scorecard file per stage")
+
+print("\n4. a project from before stages")
+pid3, ws3 = new_project("legacy")
+write(ws3, "data.csv", "a\n1\n")
+with Session(engine) as s:
+    old = Instruction(project_id=pid3, content="old objective", created_at=datetime.now() - timedelta(days=1))
+    s.add(old); s.commit(); s.refresh(old)
+    oid = old.id
+init_task(pid3, oid)
+add_task(pid3, oid, "local_model", result={"artifact_files": ["plot.png"]})
+write(ws3, "plot.png", "png")
+write(ws3, "final_dashboard.html", "old dashboard")
+write(ws3, "workflow_spec.md", "old spec")
+n3 = add_instruction(pid3, "now model it")
+init_task(pid3, n3)
+info3 = stages.begin_stage(pid3, n3)
+check(info3.get("stage_no") == 2, "a launch on a pre-stage project is stage 2", info3)
+lr = stages.record_for_instruction(str(ws3), oid)
+check(lr and lr.get("legacy") and [o["file"] for o in lr["outputs"]] == ["plot.png"],
+      "legacy stage 1 recorded from its tasks' artifact files", lr)
+check(lr and (ws3 / lr["dir"] / "workflow_spec.md").exists() and not (ws3 / "workflow_spec.md").exists(),
+      "legacy run files moved into stage 1's dir")
+check("plot.png" in stages.earlier_outputs(str(ws3), 2) and "data.csv" not in stages.earlier_outputs(str(ws3), 2),
+      "legacy outputs vs data")
+
+print("\n5. stage list for the API")
+lst = stages.stage_list(pid)
+check([x["stage_no"] for x in lst] == [1, 2] and lst[0]["status"] == "completed"
+      and lst[0]["recipe_id"] == "tabular_eda.descriptive.standard", "stage list", lst)
+
+shutil.rmtree(TMP, ignore_errors=True)
+print(f"\n{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILURE(S): ' + ', '.join(FAILS)}")
+sys.exit(1 if FAILS else 0)

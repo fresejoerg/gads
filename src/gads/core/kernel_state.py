@@ -132,10 +132,11 @@ def replayable_tasks(project_id: uuid.UUID) -> List[Task]:
     satisfied by a prior attempt's resume are skipped — their effect is already represented
     by the attempt that actually ran the code.
     """
+    # Only the LATEST stage (approach_docs/042): every stage starts with a fresh kernel and
+    # reads earlier stages through files, so replaying their code is never needed.
+    from gads.core.stages import stage_tasks
     with Session(engine) as session:
-        tasks = session.exec(
-            select(Task).where(Task.project_id == project_id).order_by(Task.created_at)
-        ).all()
+        tasks = stage_tasks(session, project_id)
         out = []
         for t in tasks:
             rj = t.result_json or {}

@@ -41,14 +41,12 @@ def _sentinel_cleaned_stdout(stdout: str) -> str:
     return "\n".join(keep).strip()
 
 
-def _get_execution_tasks(project_id: uuid.UUID) -> List[Task]:
-    """Return tasks that have executed code, ordered by creation time."""
+def _get_execution_tasks(project_id: uuid.UUID, instruction_id=None) -> List[Task]:
+    """Return one stage's tasks that have executed code, ordered by creation time (the latest
+    stage when instruction_id is None; every task for a project from before stages)."""
+    from gads.core.stages import stage_tasks
     with Session(engine) as session:
-        tasks = session.exec(
-            select(Task)
-            .where(Task.project_id == project_id)
-            .order_by(Task.created_at)
-        ).all()
+        tasks = stage_tasks(session, project_id, instruction_id)
         # Detach from session by accessing all fields
         result = []
         for t in tasks:
@@ -61,13 +59,11 @@ def _get_execution_tasks(project_id: uuid.UUID) -> List[Task]:
         return result
 
 
-def _count_bypassed(project_id: uuid.UUID) -> int:
+def _count_bypassed(project_id: uuid.UUID, instruction_id=None) -> int:
     """Count tasks that were bypassed by the RuntimeOracle (long-running)."""
+    from gads.core.stages import stage_tasks
     with Session(engine) as session:
-        tasks = session.exec(
-            select(Task)
-            .where(Task.project_id == project_id)
-        ).all()
+        tasks = stage_tasks(session, project_id, instruction_id)
         return sum(
             1 for t in tasks
             if t.assigned_to not in _SYSTEM_AGENTS
@@ -75,10 +71,10 @@ def _count_bypassed(project_id: uuid.UUID) -> int:
         )
 
 
-def export_python_script(project_id: uuid.UUID, workspace_dir: str) -> str:
+def export_python_script(project_id: uuid.UUID, workspace_dir: str, instruction_id=None) -> str:
     """Write workflow_execution.py to workspace. Returns the output path."""
-    tasks = _get_execution_tasks(project_id)
-    bypassed = _count_bypassed(project_id)
+    tasks = _get_execution_tasks(project_id, instruction_id)
+    bypassed = _count_bypassed(project_id, instruction_id)
 
     lines = [
         "# GADS Workflow Execution Script",
@@ -111,10 +107,10 @@ def export_python_script(project_id: uuid.UUID, workspace_dir: str) -> str:
     return out_path
 
 
-def export_notebook(project_id: uuid.UUID, workspace_dir: str) -> str:
+def export_notebook(project_id: uuid.UUID, workspace_dir: str, instruction_id=None) -> str:
     """Write workflow_execution.ipynb to workspace. Returns the output path."""
-    tasks = _get_execution_tasks(project_id)
-    bypassed = _count_bypassed(project_id)
+    tasks = _get_execution_tasks(project_id, instruction_id)
+    bypassed = _count_bypassed(project_id, instruction_id)
     cells = []
 
     # Title cell

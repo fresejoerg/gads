@@ -60,10 +60,11 @@ def check_metrics(expected: dict, workspace: Path) -> List[Check]:
     return results
 
 
-def check_artifacts(expected: dict, workspace: Path) -> List[Check]:
+def check_artifacts(expected: dict, workspace: Path, extra_dirs=()) -> List[Check]:
     results: List[Check] = []
     for f in expected.get("artifacts", {}).get("required", []):
-        results.append((f"artifact {f}", (workspace / f).exists(), "present" if (workspace / f).exists() else "MISSING"))
+        ok = any((d / f).exists() for d in (workspace, *extra_dirs))
+        results.append((f"artifact {f}", ok, "present" if ok else "MISSING"))
     return results
 
 
@@ -84,11 +85,12 @@ def check_methodology(expected: dict, workspace: Path) -> List[Check]:
     return results
 
 
-def score_sections(expected: dict, workspace: Path, metrics_only: bool = False) -> dict:
+def score_sections(expected: dict, workspace: Path, metrics_only: bool = False,
+                   artifact_dirs=()) -> dict:
     """The three benchmark dimensions, keyed as score_benchmark.py has always keyed them."""
     sections = {"reproducibility": check_metrics(expected, workspace)}
     if not metrics_only:
-        sections["completeness"] = check_artifacts(expected, workspace)
+        sections["completeness"] = check_artifacts(expected, workspace, tuple(artifact_dirs))
         sections["methodology"] = check_methodology(expected, workspace)
     return sections
 

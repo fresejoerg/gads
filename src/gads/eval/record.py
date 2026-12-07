@@ -105,6 +105,13 @@ class RunRecord:
     excluded_followup_tasks: int = 0
     main_workflow_found: bool = True   # False: tasks exist but none belong to a workflow
     executions: int = 1                # workflow launches on this project (latest is scored)
+    # Project stages (approach_docs/042). run_dir holds this stage's run-level files
+    # (metrics.json, dashboard, report, notebook, applied recipe): the workspace root while
+    # it is the latest stage, its stages/<NN>_<slug>/ directory once a later stage began.
+    stage_no: int = 1
+    instruction_id: Optional[str] = None
+    run_dir: Optional[Path] = None
+    n_stages: int = 1
 
     # ---- derived ---------------------------------------------------------------
     @property
@@ -129,6 +136,10 @@ class RunRecord:
         return [t for t in self.tasks if t.assigned_to == agent]
 
     def workspace_file(self, name: str) -> Optional[Path]:
+        from gads.core.stages import is_run_file
+        if self.run_dir is not None and is_run_file(name):
+            p = self.run_dir / name
+            return p if p.exists() else None
         p = self.workspace / name
         return p if p.exists() else None
 
@@ -145,7 +156,7 @@ class RunRecord:
     def applied_recipe_version(self) -> Optional[str]:
         """`version:` from the applied_recipe_<id>.md frontmatter the run copied into its
         workspace; the recipe as it was AT RUN TIME, not as it is now."""
-        for p in sorted(self.workspace.glob("applied_recipe_*.md")):
+        for p in sorted((self.run_dir or self.workspace).glob("applied_recipe_*.md")):
             try:
                 head = p.read_text(errors="replace").split("\n---", 1)[0]
             except Exception:
@@ -180,8 +191,11 @@ def partition_attempts(tasks: List[TaskView]) -> List[Attempt]:
     return attempts
 
 
-def load_run(project_id: str | uuid.UUID, workspace_root: Optional[Path] = None) -> RunRecord:
-    """Read one project's main workflow from Postgres + its workspace. Read-only."""
+def load_run(project_id: str | uuid.UUID, workspace_root: Optional[Path] = None,
+             stage: Optional[int] = None) -> RunRecord:
+    """Read one project's main workflow from Postgres + its workspace. Read-only.
+
+    `stage` picks one stage of a multi-stage project (1-based); None = the latest launch."""
     from sqlmodel import Session, select
     from gads.core.database import engine
     from gads.core.models import Project, Task
@@ -204,7 +218,17 @@ def load_run(project_id: str | uuid.UUID, workspace_root: Optional[Path] = None)
         inits = [r for r in rows if r.assigned_to == "System"
                  and (r.description or "").startswith(INIT_TASK_PREFIX)]
         init = inits[-1] if inits else None
+        from gads.core import stages as _stages
+        stage_rows = _stages._stage_instructions(s, pid)
+        stage_ids = [r.id for r in stage_rows]
+        if stage is not None:
+            if not 1 <= stage <= len(stage_ids):
+                raise LookupError(f"project {pid} has no stage {stage}")
+            want = stage_ids[stage - 1]
+            init = next((r for r in reversed(inits) if r.instruction_id == want), None)
         main = [r for r in rows if r.instruction_id == init.instruction_id] if init else []
+        instr_id = init.instruction_id if init else None
+        stage_no = (stage_ids.index(instr_id) + 1) if instr_id in stage_ids else (stage or 1)
         views = [_view(r) for r in main]
         rec = RunRecord(
             project_id=str(pid), name=p.name or "", objective=p.objective or "",
@@ -218,4 +242,22 @@ def load_run(project_id: str | uuid.UUID, workspace_root: Optional[Path] = None)
             main_workflow_found=init is not None or not rows,
             executions=len(inits),
         )
+    rec.stage_no = stage_no
+    rec.n_stages = max(1, len(stage_ids))
+    rec.instruction_id = str(instr_id) if instr_id else None
+    rec.run_dir = rec.workspace
+    if stage_no > 1:
+        # A spec file (from-spec launch, benchmark) describes stage 1; a later stage was
+        # launched from its own instruction.
+        rec.last_state = {k: v for k, v in rec.last_state.items() if k != "spec_filename"}
+    if instr_id is not None:
+        srec = _stages.record_for_instruction(str(rec.workspace), instr_id)
+        if srec and srec.get("archived"):
+            rec.run_dir = rec.workspace / srec["dir"]
+            # The project row's kernel snapshot belongs to the latest stage; an archived stage
+            # keeps its own in its record.
+            if isinstance(srec.get("kernel_vars"), dict):
+                meta = {k: v for k, v in rec.last_state.items()
+                        if not (isinstance(v, dict) and "type" in v)}
+                rec.last_state = {**meta, **srec["kernel_vars"]}
     return rec

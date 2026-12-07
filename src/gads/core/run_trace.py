@@ -278,9 +278,24 @@ def _mlflow_trace(project_id: str, fresh: bool) -> Tuple[Dict[str, Any], Optiona
     return status, norm, raw
 
 
-def call_messages(project_id: str, span_id: str) -> Optional[Dict[str, Any]]:
+def trace_key(project_id: str, stage: Optional[int] = None) -> str:
+    """The id a run's MLflow trace is derived from: the project for stage 1 (and every run
+    from before stages), the stage's instruction for a later stage (approach_docs/042)."""
+    if not stage or stage <= 1:
+        return str(project_id)
+    from sqlmodel import Session
+    from gads.core.database import engine
+    from gads.core import stages as _stages
+    with Session(engine) as s:
+        rows = _stages._stage_instructions(s, uuid.UUID(str(project_id)))
+    if stage > len(rows):
+        raise LookupError(f"no stage {stage}")
+    return str(rows[stage - 1].id)
+
+
+def call_messages(project_id: str, span_id: str, stage: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Prompt + response of one model call (litellm_request span), for the on-demand viewer."""
-    _, _, raw = _mlflow_trace(project_id, fresh=False)
+    _, _, raw = _mlflow_trace(trace_key(project_id, stage), fresh=False)
     if not raw:
         return None
     for s in raw.get("spans") or []:
@@ -351,9 +366,9 @@ def _capture_generations(project_id: str, created: Optional[float], updated: Opt
 
 
 # ----------------------------------------------------------------------------- eval
-def _eval(project_id: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+def _eval(project_id: str, stage: Optional[int] = None) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     from gads.eval import scorecard
-    path = Path(scorecard.EVALS_DIR) / f"{project_id}.json"
+    path = Path(scorecard.EVALS_DIR) / scorecard.scorecard_name(project_id, stage)
     if path.exists():
         try:
             ev = json.loads(path.read_text())
@@ -363,7 +378,7 @@ def _eval(project_id: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         except Exception as e:
             return {"state": "error", "detail": f"scorecard unreadable: {e}"}, None
     try:
-        ev = scorecard.evaluate_run(project_id)          # in memory; never written from here
+        ev = scorecard.evaluate_run(project_id, stage=stage)   # in memory; never written from here
         return {"state": "computed", "rubric_version": ev.get("rubric_version"),
                 "detail": "No stored scorecard; computed now and not saved "
                           "(scripts/eval_run.py writes it)."}, ev
@@ -585,7 +600,8 @@ def _attention(steps, groups, ev, sources, totals) -> List[Dict[str, Any]]:
     return out
 
 
-def build_trace(project_id: str | uuid.UUID, fresh: bool = False) -> Dict[str, Any]:
+def build_trace(project_id: str | uuid.UUID, fresh: bool = False,
+                stage: Optional[int] = None) -> Dict[str, Any]:
     from sqlmodel import Session, select
     from gads.core.database import engine
     from gads.core.models import Artifact, Instruction, Project, Task
@@ -602,9 +618,17 @@ def build_trace(project_id: str | uuid.UUID, fresh: bool = False) -> Dict[str, A
                               .order_by(Instruction.created_at)).all()
         s.expunge_all()
 
-    # Same main-workflow selection as eval.record.load_run (latest execution).
+    # Same main-workflow selection as eval.record.load_run (latest execution, or a stage).
     inits = [r for r in rows if r.assigned_to == "System" and (r.description or "").startswith(INIT_TASK_PREFIX)]
     init = inits[-1] if inits else None
+    if stage:
+        want = uuid.UUID(trace_key(pid, stage)) if stage > 1 else None
+        if want is None:
+            from gads.core import stages as _stages
+            with Session(engine) as s2:
+                _rows = _stages._stage_instructions(s2, uuid.UUID(pid))
+            want = _rows[0].id if _rows else None
+        init = next((r for r in reversed(inits) if r.instruction_id == want), init)
     main = [r for r in rows if r.instruction_id == init.instruction_id] if init else []
     main_ids = {str(r.id) for r in main}
     hb_cut = datetime.now() - timedelta(minutes=2)
@@ -612,8 +636,8 @@ def build_trace(project_id: str | uuid.UUID, fresh: bool = False) -> Dict[str, A
     outside = [r for r in rows if str(r.id) not in main_ids]
 
     created, updated = _epoch(project.created_at), _epoch(project.updated_at)
-    ml_status, norm, _ = _mlflow_trace(pid, fresh)
-    ev_status, ev = _eval(pid)
+    ml_status, norm, _ = _mlflow_trace(trace_key(pid, stage), fresh)
+    ev_status, ev = _eval(pid, stage)
     cap_status, gens_by_task = _capture_generations(pid, created, updated)
 
     def index(items):

@@ -57,6 +57,13 @@ class Instruction(SQLModel, table=True):
     project_id: uuid.UUID = Field(foreign_key="project.id")
     content: str
     created_at: datetime = Field(default_factory=datetime.now)
+    # Project stages (approach_docs/042). "stage" = a full workflow launch, "followup" = the
+    # follow-up lane. NULL on rows from before stages: a launch is recognised by its System init
+    # task (core/stages.py). stage_no is 1-based within the project, set when the stage begins.
+    kind: Optional[str] = None
+    stage_no: Optional[int] = None
+    # {"rerun_of": {"project_id", "stage_no"}, "reruns": [{"project_id", "stage_no"}, ...]}
+    links_json: Optional[Dict[str, Any]] = Field(default=None, sa_column=Column(JSON))
     
     project: Project = Relationship(back_populates="instructions")
     tasks: List["Task"] = Relationship(back_populates="instruction")

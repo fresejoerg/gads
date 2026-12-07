@@ -68,6 +68,7 @@ def create_master_reports(
     artifact_insights: Optional[List[Any]] = None,
     followups: Optional[List[Dict[str, Any]]] = None,
     section_notes: Optional[List[Any]] = None,
+    instruction_id: Optional[uuid.UUID] = None,
 ):
     """
     Assembles the final integrated HTML dashboard and Markdown research report.
@@ -105,7 +106,9 @@ def create_master_reports(
     # and match it to the actual file on disk.
     artifact_to_figure_label = {}
     with Session(engine) as session:
-        tasks = session.exec(select(Task).where(Task.project_id == project_id)).all()
+        # One stage's tasks (approach_docs/042): the latest stage when no instruction is given.
+        from gads.core.stages import stage_tasks
+        tasks = stage_tasks(session, project_id, instruction_id)
         for t in tasks:
             # Look for all "Figure X" mentions in the description
             fig_matches = re.findall(r"Figure\s*(\d+)", t.description, re.IGNORECASE)
@@ -418,15 +421,15 @@ def rebuild_dashboard(project_id: uuid.UUID, workspace_dir: str) -> Optional[str
     try:
         with Session(engine) as session:
             project = session.get(Project, project_id)
-            artifacts = session.exec(
-                select(Artifact).where(Artifact.project_id == project_id)
-                .order_by(Artifact.created_at)
-            ).all()
+            # The dashboard at the workspace root is the LATEST stage's (approach_docs/042):
+            # its tasks, its artifacts, and the follow-ups made since it began.
+            from gads.core.stages import stage_tasks, stage_artifacts
+            tasks = stage_tasks(session, project_id)
+            artifacts = stage_artifacts(session, project_id, tasks)
             instructions = {
                 str(i.id): i for i in session.exec(
                     select(Instruction).where(Instruction.project_id == project_id)).all()
             }
-            tasks = session.exec(select(Task).where(Task.project_id == project_id)).all()
             # Recover the Synthesizer's prose so a rebuilt dashboard keeps its section
             # commentary and captions instead of degrading to bare evidence.
             synth_tasks = sorted([t for t in tasks if t.assigned_to == "Synthesizer"
