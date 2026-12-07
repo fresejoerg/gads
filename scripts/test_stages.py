@@ -255,6 +255,44 @@ lst = stages.stage_list(pid)
 check([x["stage_no"] for x in lst] == [1, 2] and lst[0]["status"] == "completed"
       and lst[0]["recipe_id"] == "tabular_eda.descriptive.standard", "stage list", lst)
 
+print("\n7. re-running stage 2 in a new project")
+ds = TMP / "datasets"; ds.mkdir()
+(ds / "real.csv").write_text("a\n1\n")
+os.symlink(ds / "real.csv", ws / "linked.csv")
+with Session(engine) as s:
+    p = s.get(Project, pid); p.last_state_json = {"__schemas__": {"adult.csv": {}, "linked.csv": {}}}
+    s.add(p); s.commit()
+pid_b, ws_b = new_project("re-run")
+with Session(engine) as s:
+    prep = stages.prepare_rerun(pid, 2, pid_b, s)
+    ins_b = Instruction(project_id=pid_b, content="Train a classification model (edited)", kind="stage")
+    s.add(ins_b); s.flush()
+    stages.link_rerun(s, s.get(Instruction, prep["source_instruction"].id), pid, 2, ins_b, pid_b)
+    s.commit()
+    ib = ins_b.id
+check(sorted(prep["data"]) == ["adult.csv", "linked.csv"] and prep["inherited"] == [1],
+      "data = profiled files + dataset links, no outputs; stage 1 inherited", prep)
+check((ws_b / "linked.csv").is_symlink() and os.path.realpath(ws_b / "linked.csv") == str(ds / "real.csv")
+      and (ws_b / "adult.csv").is_file() and not (ws_b / "adult.csv").is_symlink(),
+      "dataset links stay links to the source, other data copied")
+check((ws_b / "eda_transformations.meta.json").is_file() and not (ws_b / "eda_transformations.meta.json").is_symlink()
+      and not (ws_b / "model.joblib").exists(), "stage 1 outputs copied, stage 2's not")
+init_task(pid_b, ib)
+info_b = stages.begin_stage(pid_b, ib)
+check(info_b.get("stage_no") == 2, "the re-run is stage 2 of the new project", info_b)
+check("transformation_manifest" in stages.available_kinds(str(ws_b), 2),
+      "the re-run can follow the inherited manifest")
+lst_b = stages.stage_list(pid_b)
+check(lst_b[0].get("inherited_from", {}).get("project_id") == str(pid)
+      and lst_b[1]["links"].get("rerun_of", {}).get("stage_no") == 2,
+      "inherited stage and rerun_of link shown", lst_b)
+lst_a = stages.stage_list(pid)
+check([r["project_id"] for r in lst_a[1]["links"].get("reruns", [])] == [str(pid_b)],
+      "the source stage lists its re-run", lst_a[1]["links"])
+check(not (ws / "stages" / lst_b[0]["dir"].split("/")[-1] / "x").exists()
+      and stages.record_for_instruction(str(ws), i1).get("instruction_id") == str(i1),
+      "the source project's records are untouched")
+
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"\n{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILURE(S): ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

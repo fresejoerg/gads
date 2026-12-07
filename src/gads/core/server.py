@@ -702,6 +702,69 @@ def get_project_stages(project_id: uuid.UUID):
     return {"stages": _stages.stage_list(project_id)}
 
 
+class StageRerunRequest(BaseModel):
+    objective: Optional[str] = None   # default: the stage's own instruction
+    name: Optional[str] = None
+    launch: bool = True
+
+
+@app.post("/projects/{project_id}/stages/{stage_no}/rerun")
+async def rerun_stage(project_id: uuid.UUID, stage_no: int, req: StageRerunRequest,
+                      background_tasks: BackgroundTasks, caller: Caller = Depends(current_user)):
+    """Re-run stage n of a project in a NEW project (approach_docs/042 phase D).
+
+    The new project inherits the data and stages 1..n-1 (copied, read as history), runs
+    stage n with the same (or an edited) instruction, and both stages point at each other
+    (`rerun_of` / `reruns` in Instruction.links_json)."""
+    from gads.core import stages as _stages
+    with Session(engine) as s:
+        src = s.get(Project, project_id)
+        if src is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        rows = _stages._stage_instructions(s, project_id)
+        if not 1 <= stage_no <= len(rows):
+            raise HTTPException(status_code=404, detail=f"Project has no stage {stage_no}")
+        if s.exec(select(Task).where(Task.project_id == project_id,
+                                     Task.status.in_(["pending", "running"]))).first():
+            raise HTTPException(status_code=409, detail="The project has work in flight; re-run when it is finished")
+        objective = (req.objective or rows[stage_no - 1].content or "").strip()
+        if not objective:
+            raise HTTPException(status_code=400, detail="The stage has no instruction; pass objective")
+        owner_id = src.owner_id
+        src_state = src.last_state_json or {}
+        src_name = src.name
+    owner = tenancy.owner_of_project(project_id)
+    if req.launch:
+        require_model_keys(owner)
+        await require_home_model(owner)
+    with Session(engine) as s:
+        new = Project(name=req.name or f"{src_name} · re-run of stage {stage_no}", objective=objective,
+                      owner_id=owner_id,
+                      last_state_json={k: src_state[k] for k in ("fast_mode", "disable_recipes", "__schemas__")
+                                       if k in src_state})
+        s.add(new)
+        s.commit()
+        s.refresh(new)
+        try:
+            prep = _stages.prepare_rerun(project_id, stage_no, new.id, s)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        ins = Instruction(project_id=new.id, content=objective, kind="stage", stage_no=stage_no)
+        s.add(ins)
+        s.flush()
+        src_ins = s.get(Instruction, prep["source_instruction"].id)
+        _stages.link_rerun(s, src_ins, project_id, stage_no, ins, new.id)
+        s.commit()
+        new_id, ins_id = new.id, ins.id
+    print(f"  [Stages] Project {new_id} re-runs stage {stage_no} of {project_id} "
+          f"(inherits stage(s) {prep['inherited'] or 'none'}, {len(prep['data'])} data file(s)).", flush=True)
+    if req.launch:
+        ACTIVE_WORKFLOWS.add(new_id)
+        background_tasks.add_task(run_agent_workflow_wrapper, new_id, objective, ins_id)
+    return {"project_id": str(new_id), "instruction_id": str(ins_id), "stage_no": stage_no,
+            "inherited": prep["inherited"], "data": prep["data"], "launched": req.launch}
+
+
 @app.get("/projects/{project_id}/kernel")
 async def get_project_kernel(project_id: uuid.UUID):
     """Live namespace of a project's sandbox session (no side effects).

@@ -317,6 +317,7 @@ ROUTE_POLICY: Dict[tuple, str] = {
     ("GET", "/projects/{project_id}/kernel"): OWNER,
     ("GET", "/projects/{project_id}/trace"): OWNER,
     ("GET", "/projects/{project_id}/stages"): OWNER,
+    ("POST", "/projects/{project_id}/stages/{stage_no}/rerun"): OWNER,
     ("GET", "/projects/{project_id}/trace/calls/{span_id}"): OWNER,
     ("POST", "/projects/{project_id}/rehydrate"): OWNER,
     ("POST", "/projects/{project_id}/followup"): OWNER,

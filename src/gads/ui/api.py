@@ -145,7 +145,10 @@ def _project_details_cached(project_id, who):
 
 def project_stages(project_id):
     """GET /projects/{id}/stages (approach_docs/042): [] for none or on error."""
-    return (_project_stages_cached(str(project_id), caller_key()) or []) if project_id else []
+    if not project_id:
+        return []
+    res = _project_stages_cached(str(project_id), caller_key())
+    return (res or {}).get("stages") or [] if isinstance(res, dict) else []
 
 
 @_cached

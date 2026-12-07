@@ -77,9 +77,11 @@ _STAGE_STATUS_ICON = {"completed": ":green[:material/check_circle:]", "failed": 
 def _stage_strip(pid: str) -> None:
     """The project's stages (approach_docs/042), shown once there are two or more."""
     stages = project_stages(pid)
-    if len(stages) < 2:
+    linked = any((x.get("links") or {}).get(k) for x in stages for k in ("rerun_of", "reruns"))
+    if len(stages) < 2 and not linked:
         return
-    with st.expander(f"{len(stages)} stages", expanded=False, icon=":material/stacks:"):
+    label = f"{len(stages)} stages" if len(stages) > 1 else "Stage"
+    with st.expander(label, expanded=False, icon=":material/stacks:"):
         for x in stages:
             icon = _STAGE_STATUS_ICON.get(x.get("status") or "", ":gray[:material/radio_button_unchecked:]")
             line = f"{icon} **Stage {x['stage_no']}** · {html.escape((x.get('instruction') or '')[:120])}"
@@ -96,7 +98,34 @@ def _stage_strip(pid: str) -> None:
                 meta.append(f"re-run of project `{str(r.get('project_id', ''))[:8]}` stage {r.get('stage_no')}")
             for r in links.get("reruns") or []:
                 meta.append(f"re-run in project `{str(r.get('project_id', ''))[:8]}` stage {r.get('stage_no')}")
-            st.markdown(line + ("  \n" + " · ".join(meta) if meta else ""))
+            if x.get("inherited_from"):
+                meta.append(f"inherited from project `{str(x['inherited_from'].get('project_id', ''))[:8]}`")
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.markdown(line + ("  \n" + " · ".join(meta) if meta else ""), width="stretch")
+                if x.get("status") in ("completed", "failed", "halted", "cancelled") and not x.get("inherited_from"):
+                    if st.button("Re-run", key=f"rerun_{pid}_{x['stage_no']}", type="tertiary",
+                                 icon=":material/replay:",
+                                 help="Re-run this stage in a new project that inherits the data "
+                                      "and the earlier stages."):
+                        _rerun_dialog(pid, x)
+
+
+@st.dialog("Re-run a stage in a new project")
+def _rerun_dialog(pid: str, x: dict) -> None:
+    n = x["stage_no"]
+    st.write(f"A new project gets this project's data"
+             + (f" and stages 1–{n - 1} (copied, shown as inherited)" if n > 2 else
+                " and stage 1 (copied, shown as inherited)" if n == 2 else "")
+             + f", then runs stage {n} again. Both stages link to each other; this project is not changed.")
+    text = st.text_area("Instruction", value=x.get("instruction") or "", height=120)
+    if st.button("Start re-run", type="primary", icon=":material/replay:"):
+        res = api_post(f"/projects/{pid}/stages/{n}/rerun", {"objective": text.strip()})
+        if res and res.get("project_id"):
+            st.session_state.current_project_id = res["project_id"]
+            st.toast(f"Re-run of stage {n} started in a new project.")
+            st.rerun()
+        else:
+            st.error((res or {}).get("detail") if isinstance(res, dict) else "Re-run failed to start.")
 
 
 # ----------------------------------------------------------------------------- composer

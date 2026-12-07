@@ -24,7 +24,7 @@ import os
 import re
 import shutil
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 STAGES_DIR = "stages"
@@ -542,3 +542,98 @@ def available_kinds(workspace: str, stage_no: int) -> Dict[str, Dict[str, Any]]:
                 if k not in out or out[k]["stage_no"] <= n:
                     out[k] = {"file": f, "stage_no": n}
     return out
+
+
+# ——— re-running a stage in a new project (approach_docs/042 phase D) ————————————————
+
+def data_files(workspace: str, schemas: Optional[Dict[str, Any]] = None) -> List[str]:
+    """The project's DATA at the workspace root: dataset links and profiled files that no
+    stage recorded as an output and that are not run files."""
+    outs = set()
+    for r in records(workspace):
+        outs |= {o.get("file") for o in r.get("outputs") or []}
+    names = []
+    for name in sorted(os.listdir(workspace)) if os.path.isdir(workspace) else []:
+        full = os.path.join(workspace, name)
+        if name in _SKIP_DIRS or name in outs or is_run_file(name) or name.startswith("."):
+            continue
+        if os.path.islink(full) or (os.path.isfile(full) and name in (schemas or {})):
+            names.append(name)
+    return names
+
+
+def prepare_rerun(src_pid, stage_no: int, new_pid, session) -> Dict[str, Any]:
+    """Fill a NEW project's workspace and DB for re-running stage `stage_no` of `src_pid`.
+
+    The new project gets the source's data (links stay links, other files are copied) and
+    its stages 1..stage_no-1 as INHERITED stages: their outputs and stage directories are
+    copied (never linked, so the new project cannot write into the old one) and each gets
+    a `stage` instruction marked inherited. Returns {inherited: [n…], data: [files],
+    source_instruction} for the caller, which creates and launches the re-run instruction.
+    Raises ValueError for an unknown stage."""
+    from gads.core.config import workspace_root
+    from gads.core.models import Instruction, Project
+    src_ws = os.path.join(workspace_root(), str(src_pid))
+    dst_ws = os.path.join(workspace_root(), str(new_pid))
+    os.makedirs(dst_ws, exist_ok=True)
+    rows = _stage_instructions(session, src_pid)
+    if not 1 <= stage_no <= len(rows):
+        raise ValueError(f"project has {len(rows)} stage(s); no stage {stage_no}")
+    src = session.get(Project, src_pid)
+    schemas = ((src.last_state_json or {}).get("__schemas__") or {}) if src else {}
+
+    data = data_files(src_ws, schemas)
+    for name in data:
+        s_full, d_full = os.path.join(src_ws, name), os.path.join(dst_ws, name)
+        if os.path.lexists(d_full):
+            continue
+        if os.path.islink(s_full):
+            os.symlink(os.path.realpath(s_full), d_full)   # same read-only dataset source
+        else:
+            shutil.copy2(s_full, d_full)
+    if os.path.isdir(os.path.join(src_ws, "upstream")) and not os.path.exists(os.path.join(dst_ws, "upstream")):
+        # artifacts_from links are relative to the workspaces root: valid at the same depth.
+        shutil.copytree(os.path.join(src_ws, "upstream"), os.path.join(dst_ws, "upstream"), symlinks=True)
+
+    recs = {str(r.get("instruction_id")): r for r in records(src_ws)}
+    inherited = []
+    base = datetime.now()
+    for n, ins in enumerate(rows[:stage_no - 1], start=1):
+        rec = dict(recs.get(str(ins.id)) or {})
+        new_ins = Instruction(project_id=new_pid, content=ins.content, kind="stage", stage_no=n,
+                              created_at=base.replace(microsecond=0) - timedelta(seconds=stage_no - n),
+                              links_json={"inherited_from": {"project_id": str(src_pid), "stage_no": n,
+                                                             "instruction_id": str(ins.id)}})
+        session.add(new_ins)
+        session.flush()
+        for o in rec.get("outputs") or []:
+            f = o.get("file")
+            s_full, d_full = os.path.join(src_ws, f), os.path.join(dst_ws, f)
+            if f and os.path.isfile(s_full) and not os.path.lexists(d_full):
+                os.makedirs(os.path.dirname(d_full), exist_ok=True)
+                shutil.copy2(s_full, d_full)
+        if rec.get("dir") and os.path.isdir(os.path.join(src_ws, rec["dir"])):
+            shutil.copytree(os.path.join(src_ws, rec["dir"]), os.path.join(dst_ws, rec["dir"]),
+                            dirs_exist_ok=True)
+        if rec:
+            rec.update({"instruction_id": str(new_ins.id), "archived": True,
+                        "inherited_from": {"project_id": str(src_pid), "stage_no": n,
+                                           "instruction_id": str(ins.id)}})
+            rec.pop("files_before", None)
+            _write_record(dst_ws, os.path.basename(rec["dir"]), rec)
+        inherited.append(n)
+    return {"inherited": inherited, "data": data, "source_instruction": rows[stage_no - 1]}
+
+
+def link_rerun(session, src_ins, src_pid, stage_no: int, new_ins, new_pid) -> None:
+    """Record the re-run both ways: `rerun_of` on the new stage, `reruns` on the source."""
+    new_ins.links_json = {**(new_ins.links_json or {}),
+                          "rerun_of": {"project_id": str(src_pid), "stage_no": stage_no,
+                                       "instruction_id": str(src_ins.id)}}
+    links = dict(src_ins.links_json or {})
+    links["reruns"] = list(links.get("reruns") or []) + [
+        {"project_id": str(new_pid), "stage_no": stage_no, "instruction_id": str(new_ins.id),
+         "at": _now()}]
+    src_ins.links_json = links
+    session.add(new_ins)
+    session.add(src_ins)
