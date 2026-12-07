@@ -241,7 +241,7 @@
                             {% if provenance.choice.others %}Also satisfying the objective:
                             {% for o in provenance.choice.others %}<code>{{ o }}</code>{{ ", " if not loop.last else "." }}{% endfor %}{% endif %}
                         </p>
-                        {% if provenance.choice.reasoning %}<p class="prov-blurb"><em>{{ provenance.choice.reasoning }}</em></p>{% endif %}
+                        {% if provenance.choice.reasoning %}<p class="prov-blurb">Router's reasoning: <em>{{ provenance.choice.reasoning }}</em></p>{% endif %}
                         {% endif %}
                     </div>
                     {% endif %}

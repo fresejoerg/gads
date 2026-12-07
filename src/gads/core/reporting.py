@@ -270,7 +270,7 @@ def _build_markdown(project_id, narrative, takeaways, key_metrics, sections, orp
             if ch.get("others"):
                 md += ["Also satisfying the objective: " + ", ".join(f"`{o}`" for o in ch["others"]) + "."]
             if ch.get("reasoning"):
-                md += ["", f"> {ch['reasoning']}"]
+                md += ["", f"> Router's reasoning: {ch['reasoning']}"]
             md += [""]
     md += ["Each step below is one stage of that plan, in execution order.", ""]
 

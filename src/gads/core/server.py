@@ -2674,7 +2674,11 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             # from the same inputs the plan was built from, and persist it on the
             # project so it is inspectable while the run is live.
             if recipe_tier == "deterministic" and knowledge_report and knowledge_report.recommended_dag_nodes:
-                _selection = "pinned" if spec_hints.get("recipe_id") == knowledge_report.recipe_id else "routed"
+                # Pinned only when the recipe came from a spec file the run was given; the
+                # SpecDrafter's own recipe_id is a hint the Router may follow, not a pin
+                # (it made routed runs read "compiled from the recipe named by the spec").
+                _selection = ("pinned" if spec_pinned_recipe and spec_pinned_recipe == knowledge_report.recipe_id
+                              else "routed")
                 dial_info = compiled_plan_dial(knowledge_report.recommended_dag_nodes, _selection)
                 dial_info["recipe_id"] = knowledge_report.recipe_id
             elif recipe_tier == "advisory" and knowledge_report:
@@ -3131,7 +3135,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                                 # list_projects exists because of exactly this. Merge:
                                 # snapshot wins on kernel keys, metadata is preserved.
                                 _meta_keys = ("fast_mode", "disable_recipes", "spec_filename", "dial",
-                                              "engine_id")
+                                              "engine_id", "recipe_choice")
                                 _prev = project.last_state_json or {}
                                 _merged = dict(executor.authoritative_state or {})
                                 for _k in _meta_keys:
