@@ -1,6 +1,7 @@
 ---
 id: tabular_supervised.selection.classification
-version: 1.6.0
+version: 1.6.1
+complexity: advanced   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
 

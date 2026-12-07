@@ -7,6 +7,10 @@ from gads.core import taxonomy as tx
 
 class RouterInput(BaseModel):
     objective: str
+    # The user's own words, when the objective above is a drafted paraphrase of them: what
+    # the user ASKED FOR decides which recipes satisfy it (a paraphrase tends to add
+    # "high-performing", which is not a request for AutoML).
+    instruction: Optional[str] = None
     available_recipes: List[Dict[str, Any]] = []
 
 # The label vocabulary is DERIVED from taxonomy.yaml, never restated here. Three
@@ -23,8 +27,13 @@ class RouterOutput(BaseModel):
         "The canonical modality, from the controlled vocabulary in the system prompt "
         "(e.g. 'tabular', 'relational', 'text'). 'unknown' if nothing fits."))
     matched_recipe_id: Optional[str] = Field(None, description="The ID of a recipe that perfectly matches the methodology required for the objective.")
+    satisfying_recipe_ids: List[str] = Field(default_factory=list, description=(
+        "EVERY recipe ID that would deliver what the objective asks for (including "
+        "matched_recipe_id). GADS picks the most basic of these."))
     confidence: float = Field(description="Score between 0.0 and 1.0")
-    reasoning: Optional[str] = Field(None, description="Brief justification for the classification and recipe choice.")
+    reasoning: Optional[str] = Field(None, description=(
+        "Why this recipe: what in the objective it satisfies, and why each other satisfying "
+        "or near recipe was not chosen. Two to four sentences, shown to the user."))
 
 class DataScienceRouter(BaseAgent[RouterInput, RouterOutput]):
     def __init__(self, model: str = "local_model"):
@@ -53,8 +62,12 @@ class DataScienceRouter(BaseAgent[RouterInput, RouterOutput]):
         # 4096 fits reasoning + JSON while still failing fast on a true runaway (8192).
         kwargs.setdefault("max_tokens", 4096)
         # Use super().run to get streaming support
+        user_msg = f"OBJECTIVE: {input_data.objective}"
+        if input_data.instruction and input_data.instruction.strip() != input_data.objective.strip():
+            user_msg = (f"USER INSTRUCTION (verbatim; decides what is requested): "
+                        f"{input_data.instruction.strip()}\n\n{user_msg}")
         res = await super().run(
-            f"OBJECTIVE: {input_data.objective}",
+            user_msg,
             system_prompt=formatted_prompt,
             **kwargs
         )
@@ -65,6 +78,10 @@ class DataScienceRouter(BaseAgent[RouterInput, RouterOutput]):
             if res.content.matched_recipe_id and res.content.matched_recipe_id not in valid_ids:
                 print(f"  [Router] Hallucinated matched_recipe_id '{res.content.matched_recipe_id}' reset to None.", flush=True)
                 res.content.matched_recipe_id = None
+            sat = [i for i in (res.content.satisfying_recipe_ids or []) if i in valid_ids]
+            if res.content.matched_recipe_id and res.content.matched_recipe_id not in sat:
+                sat.insert(0, res.content.matched_recipe_id)
+            res.content.satisfying_recipe_ids = list(dict.fromkeys(sat))
 
             # Normalize the labels to the controlled vocabulary. A model that answers with
             # a near-miss synonym ('survival_analysis', 'timeseries') is right about the

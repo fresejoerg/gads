@@ -41,16 +41,31 @@ _PROVENANCE = {
 }
 
 
+def _choice_for_reader(choice: dict, recipe_id) -> Optional[dict]:
+    """Why this recipe (approach_docs/042): the Router's reasoning, the rule GADS applied,
+    and the other recipes that would also have satisfied the objective. None when the
+    choice was not recorded or describes another recipe."""
+    if not choice or not choice.get("recipe_id") or (recipe_id and choice["recipe_id"] != recipe_id):
+        return None
+    others = [c for c in choice.get("candidates") or [] if c.get("id") != choice["recipe_id"]]
+    return {"rule": choice.get("rule"), "reasoning": (choice.get("reasoning") or "").strip(),
+            "router_choice": (choice.get("router_choice")
+                              if choice.get("router_choice") not in (None, choice["recipe_id"]) else None),
+            "others": [f"{c['id']} ({c.get('complexity', 'standard')})" for c in others]}
+
+
 def _selection_provenance(project_id) -> dict:
     """What produced this plan, in the reader's terms. Never raises: a report must render."""
     try:
         with Session(engine) as session:
             proj = session.get(Project, project_id)
             dial = ((proj.last_state_json or {}).get("dial") or {}) if proj else {}
+            choice = ((proj.last_state_json or {}).get("recipe_choice") or {}) if proj else {}
         label, tone, blurb = _PROVENANCE.get(dial.get("selection"), _PROVENANCE["drafted"])
         return {"label": label, "tone": tone, "blurb": blurb,
                 "recipe_id": dial.get("recipe_id"), "rung": dial.get("rung"),
-                "confidence": dial.get("recipe_confidence")}
+                "confidence": dial.get("recipe_confidence"),
+                "choice": _choice_for_reader(choice, dial.get("recipe_id"))}
     except Exception as e:
         print(f"  [Reporting] provenance unavailable ({type(e).__name__}); "
               f"labelling conservatively as drafted.")
@@ -247,6 +262,16 @@ def _build_markdown(project_id, narrative, takeaways, key_metrics, sections, orp
         _rid = f" (`{provenance['recipe_id']}`)" if provenance.get("recipe_id") else ""
         md += [f"**Plan provenance — {provenance['label']}**{_rid}", "",
                provenance["blurb"], ""]
+        ch = provenance.get("choice")
+        if ch:
+            md += [f"**Why this recipe:** {ch['rule']}."]
+            if ch.get("router_choice"):
+                md += [f"The Router proposed `{ch['router_choice']}`; GADS applied the rule above."]
+            if ch.get("others"):
+                md += ["Also satisfying the objective: " + ", ".join(f"`{o}`" for o in ch["others"]) + "."]
+            if ch.get("reasoning"):
+                md += ["", f"> {ch['reasoning']}"]
+            md += [""]
     md += ["Each step below is one stage of that plan, in execution order.", ""]
 
     for sec in sections:

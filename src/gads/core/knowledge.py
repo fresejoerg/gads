@@ -107,6 +107,51 @@ class Recipe(BaseModel):
     rationale: str = ""
     provides: List[RecipeProvides] = []
     consumes: List[RecipeConsumes] = []
+    # How much machinery the recipe brings, for choosing among recipes that ALL satisfy an
+    # objective: the most basic one wins unless the objective asks for what a richer one
+    # adds (choose_recipe). basic | standard | advanced.
+    complexity: str = "standard"
+
+
+COMPLEXITY_RANK = {"basic": 0, "standard": 1, "advanced": 2}
+
+
+def choose_recipe(candidates: List["Recipe"], router_choice: Optional[str] = None,
+                  available: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Pick among recipes that ALL satisfy the objective (the Router's judgment).
+
+    Rule, in order: (1) a recipe that follows an earlier stage's output (`consumes` a kind
+    in `available`); (2) the most basic (`complexity`); (3) the Router's own choice; (4)
+    the order given. Returns {chosen, rule, candidates: [{id, complexity, follows}]}."""
+    seen, cands = set(), []
+    for r in candidates:
+        if r is not None and r.id not in seen:
+            seen.add(r.id)
+            cands.append(r)
+    if not cands:
+        return {"chosen": None, "rule": "no candidate", "candidates": []}
+    avail = available or {}
+
+    def follows(r):
+        return sorted({c.kind for c in (r.consumes or []) if c.kind in avail})
+
+    def key(ir):
+        i, r = ir
+        return (0 if follows(r) else 1, COMPLEXITY_RANK.get(r.complexity, 1),
+                0 if r.id == router_choice else 1, i)
+    chosen = min(enumerate(cands), key=key)[1]
+    info = [{"id": r.id, "complexity": r.complexity, "follows": follows(r)} for r in cands]
+    if len(cands) == 1:
+        rule = "only recipe that satisfies the objective"
+    elif follows(chosen) and any(not follows(r) for r in cands):
+        rule = (f"follows an earlier stage's {', '.join(follows(chosen)).replace('_', ' ')}"
+                + ("" if not any(follows(r) and r is not chosen for r in cands)
+                   else f"; most basic of those ({chosen.complexity})"))
+    elif any(COMPLEXITY_RANK.get(r.complexity, 1) > COMPLEXITY_RANK.get(chosen.complexity, 1) for r in cands):
+        rule = f"most basic recipe that satisfies the objective ({chosen.complexity})"
+    else:
+        rule = "the Router's choice among equally basic recipes" if chosen.id == router_choice else "first of equally basic recipes"
+    return {"chosen": chosen, "rule": rule, "candidates": info}
 
 
 def apply_consumes(recipe: "Recipe", available: Dict[str, Dict[str, Any]]):
@@ -541,7 +586,8 @@ class KnowledgeRegistry:
         applies_when. Pin-only research instruments are withheld by default: showing an
         agent a recipe it must never choose can only produce a wrong choice. Spec pins
         resolve through `get_recipe` and are unaffected."""
-        return [{"id": r.id, "rationale": r.rationale, "applies_when": r.applies_when}
+        return [{"id": r.id, "complexity": r.complexity, "rationale": r.rationale,
+                 "applies_when": r.applies_when}
                 for r in self.recipes.values()
                 if include_pin_only or not self.is_pin_only(r.applies_when)]
 

@@ -1724,6 +1724,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         recipe_id = None
         recipe = None
         recipe_tier = "none"
+        # Why this recipe, for the reader (dashboard, report, stage record, Run Trace).
+        recipe_choice: Dict[str, Any] = {}
 
         # DETERMINISTIC ROUTING: when the spec pins a valid recipe, the Router LLM
         # call is redundant — the pin overrides its match anyway (see the HARD PIN
@@ -1753,6 +1755,9 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     confidence=1.0,
                     reasoning=f"Deterministic route: spec pins recipe '{pinned.id}'. Router LLM call skipped."
                 )
+                recipe_choice = {"recipe_id": pinned.id, "rule": "named by the project's spec (pin)",
+                                 "reasoning": "The spec names this recipe, so it was used without a Router call.",
+                                 "candidates": [{"id": pinned.id, "complexity": pinned.complexity}]}
                 pinned = _follow_earlier_stages(pinned)
                 knowledge_report = ReconciliationReport(
                     recipe_id=pinned.id,
@@ -1828,6 +1833,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     router = DataScienceRouter(model=router_model)
                     router_res = await router.run(RouterInput(
                         objective=formalized_objective,
+                        instruction=objective,
                         available_recipes=registry.get_recipes_summary()
                     ), stream_callback=stream_router_callback)
                     intent = router_res.content
@@ -1919,6 +1925,40 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                                 print(f"  [Router] Oracle match for the corrected labels: {recipe_id}.",
                                       flush=True)
 
+                        # MOST BASIC FIRST (approach_docs/042): among the recipes the Router
+                        # says satisfy the objective, a later stage prefers one that follows an
+                        # earlier stage's output, then the most basic. The model judges what
+                        # satisfies the objective; this rule picks among those.
+                        if recipe is not None and not pin_forced:
+                            try:
+                                from gads.core.knowledge import choose_recipe
+                                _cands = [recipe] + [registry.get_recipe(i) for i in
+                                                     (intent.satisfying_recipe_ids or [])]
+                                _cands = [c for c in _cands if c is not None
+                                          and not registry.is_pin_only(c.applies_when)
+                                          and not registry.label_conflicts(c, intent.task_type,
+                                                                           intent.data_modality)]
+                                _avail = (_stages.available_kinds(workspace_dir, stage_no)
+                                          if stage_no > 1 else {})
+                                _pick = choose_recipe(_cands, recipe.id, _avail)
+                                if _pick["chosen"] is not None and _pick["chosen"].id != recipe.id:
+                                    print(f"  [Router] Choosing '{_pick['chosen'].id}' over the Router's "
+                                          f"'{recipe.id}': {_pick['rule']}.", flush=True)
+                                    recipe, recipe_id = _pick["chosen"], _pick["chosen"].id
+                                    intent.matched_recipe_id = recipe_id
+                                recipe_choice = {"recipe_id": recipe_id, "rule": _pick["rule"],
+                                                 "router_choice": _pick["candidates"][0]["id"] if _pick["candidates"] else None,
+                                                 "reasoning": intent.reasoning,
+                                                 "candidates": _pick["candidates"]}
+                            except Exception as _ce:
+                                print(f"  [Router] recipe choice rule skipped: {_ce}", flush=True)
+                        if recipe is not None and not recipe_choice:
+                            recipe_choice = {"recipe_id": recipe.id,
+                                             "rule": ("named by the project's spec (pin)" if spec_pinned_recipe
+                                                      else "fallback after the Router's match did not fit"),
+                                             "reasoning": intent.reasoning,
+                                             "candidates": [{"id": recipe.id, "complexity": recipe.complexity}]}
+
                         if recipe is None:
                             recipe_tier = "none"
                         elif pin_forced:
@@ -1957,8 +1997,15 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         trace_context.get().update({"recipe_id": recipe.id})
 
                     route_task.status = "completed"
+                    _choice_md = ""
+                    if recipe_choice:
+                        _others = [c["id"] for c in recipe_choice.get("candidates", []) if c["id"] != recipe_choice.get("recipe_id")]
+                        _choice_md = (f"**Recipe choice:** `{recipe_choice.get('recipe_id')}` ({recipe_choice.get('rule')})"
+                                      + (f"; also satisfying: {', '.join(f'`{o}`' for o in _others)}" if _others else "")
+                                      + "\n\n")
                     route_task.result_json = {
-                        "stdout": f"**Decision Reasoning:**\n{intent.reasoning}\n\n**Intent Classification:**\n- Task Type: `{intent.task_type}`\n- Modality: `{intent.data_modality}`\n- Confidence: `{intent.confidence}`\n- Matched Recipe: `{intent.matched_recipe_id or 'None'}`\n\n--- KNOWLEDGE BASE ---\n{recipe_info}",
+                        "recipe_choice": recipe_choice or None,
+                        "stdout": f"{_choice_md}**Decision Reasoning:**\n{intent.reasoning}\n\n**Intent Classification:**\n- Task Type: `{intent.task_type}`\n- Modality: `{intent.data_modality}`\n- Confidence: `{intent.confidence}`\n- Matched Recipe: `{intent.matched_recipe_id or 'None'}`\n\n--- KNOWLEDGE BASE ---\n{recipe_info}",
                         "model_used": router_model,
                         "usage": usage_snapshot(route_task.id),
                     }
@@ -2008,6 +2055,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                 "confidence": getattr(intent, "confidence", None),
                 "reasoning": (getattr(intent, "reasoning", None) or "")[:400],
                 "chosen_recipe": recipe_id,
+                "router_satisfying": list(getattr(intent, "satisfying_recipe_ids", None) or []),
+                "choice_rule": (recipe_choice or {}).get("rule"),
                 "oracle_candidates": [r.id for r in _oracle],
                 "verdict": _verdict,
                 # A spec pin overrides the Router, so the verdict describes the PIN, not the
@@ -2020,6 +2069,20 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             print(f"  [Routing] Warning: decision record failed: {_re}", flush=True)
 
         print(f"  [Router] Intent: {intent.task_type} (Recipe: {intent.matched_recipe_id})", flush=True)
+        if recipe_choice:
+            try:
+                with Session(engine) as session:
+                    _p = session.get(Project, project_id)
+                    if _p is not None:
+                        _st = dict(_p.last_state_json or {})
+                        _st["recipe_choice"] = recipe_choice
+                        _p.last_state_json = _st
+                        session.add(_p)
+                        session.commit()
+                if instruction_id:
+                    _stages.update_record(workspace_dir, instruction_id, recipe_choice=recipe_choice)
+            except Exception as _pe:
+                print(f"  [Router] could not record the recipe choice: {_pe}", flush=True)
 
         if await is_cancelled(): return
 

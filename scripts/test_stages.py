@@ -250,6 +250,30 @@ for rid, replaced in (("binary_classification.tabular.standard", ["preprocessing
     check([t.id for t in rec.dag] != ids and apply_consumes(rec, {})[0] is rec,
           f"{rid}: the registry's recipe is untouched; no earlier stage = unchanged")
 
+print("\n5b. choosing among recipes that satisfy the objective")
+from gads.core.knowledge import choose_recipe  # noqa: E402
+ag, sel, basic = (reg.get_recipe(i) for i in ("tabular_automl.autogluon.standard",
+                                               "tabular_supervised.selection.classification",
+                                               "binary_classification.tabular.standard"))
+check(basic.complexity == "basic" and ag.complexity == "advanced" and sel.complexity == "advanced",
+      "classification recipes declare their complexity")
+pick = choose_recipe([ag, sel, basic], ag.id)
+check(pick["chosen"].id == basic.id and "most basic" in pick["rule"], "the most basic satisfying recipe wins", pick["rule"])
+pick = choose_recipe([ag, sel], ag.id)
+check(pick["chosen"].id == ag.id, "equally basic: the Router's choice stands", pick["rule"])
+pick = choose_recipe([ag, sel], ag.id, {"transformation_manifest": {"file": "m", "stage_no": 1}})
+check(pick["chosen"].id == sel.id and "follows" in pick["rule"], "a later stage prefers the recipe that follows", pick["rule"])
+pick = choose_recipe([ag], ag.id, {"transformation_manifest": {}})
+check(pick["chosen"].id == ag.id and pick["rule"].startswith("only"), "a single candidate is kept")
+from gads.agents.router import RouterOutput  # noqa: E402
+check("satisfying_recipe_ids" in RouterOutput.model_json_schema()["properties"], "Router lists satisfying recipes")
+from gads.core.reporting import _choice_for_reader  # noqa: E402
+rd = _choice_for_reader({"recipe_id": basic.id, "rule": "r", "router_choice": ag.id, "reasoning": "why",
+                         "candidates": [{"id": ag.id, "complexity": "advanced"}, {"id": basic.id}]}, basic.id)
+check(rd and rd["router_choice"] == ag.id and rd["others"] == [f"{ag.id} (advanced)"] and rd["reasoning"] == "why",
+      "the report states the rule, the Router's proposal and the alternatives")
+check(_choice_for_reader({"recipe_id": "x"}, "y") is None, "a choice for another recipe is not shown")
+
 print("\n6. stage list for the API")
 lst = stages.stage_list(pid)
 check([x["stage_no"] for x in lst] == [1, 2] and lst[0]["status"] == "completed"

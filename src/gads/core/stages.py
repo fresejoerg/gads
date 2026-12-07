@@ -214,6 +214,7 @@ def stage_list(project_id) -> List[Dict[str, Any]]:
                 "inherited_from": rec.get("inherited_from"),
                 "n_outputs": len(rec.get("outputs") or []),
                 "follows": rec.get("follows") or [],
+                "recipe_choice": rec.get("recipe_choice"),
                 "dashboard": dash,
                 "latest": i == len(rows),
             })

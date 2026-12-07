@@ -1,6 +1,7 @@
 ---
 id: binary_classification.tabular.standard
-version: 1.5.0
+version: 1.5.1
+complexity: basic   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
 

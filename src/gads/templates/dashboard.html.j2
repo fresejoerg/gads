@@ -235,6 +235,14 @@
                             {% endif %}
                         </div>
                         <p class="prov-blurb">{{ provenance.blurb }}</p>
+                        {% if provenance.choice %}
+                        <p class="prov-blurb"><strong>Why this recipe:</strong> {{ provenance.choice.rule }}.
+                            {% if provenance.choice.router_choice %}The Router proposed <code>{{ provenance.choice.router_choice }}</code>; GADS applied the rule above.{% endif %}
+                            {% if provenance.choice.others %}Also satisfying the objective:
+                            {% for o in provenance.choice.others %}<code>{{ o }}</code>{{ ", " if not loop.last else "." }}{% endfor %}{% endif %}
+                        </p>
+                        {% if provenance.choice.reasoning %}<p class="prov-blurb"><em>{{ provenance.choice.reasoning }}</em></p>{% endif %}
+                        {% endif %}
                     </div>
                     {% endif %}
 

@@ -1,6 +1,7 @@
 ---
 id: survival_analysis.cox_regression
-version: 1.2.0
+version: 1.2.1
+complexity: basic   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
 

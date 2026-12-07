@@ -144,12 +144,13 @@ flat file. `tabular` is a single table.
   Signals: 'recommend', 'recommender', 'top-N', 'users who liked', 'implicit feedback'.
 - **`nlp.thematic`** vs **`retrieval.semantic_search`** — extracting human-meaningful themes from
   text, versus embedding text and retrieving similar items by distance.
-- **AutoML vs reasoned model selection** — both are `classification.*` or `regression.*`; the
-  difference is the DELIVERABLE and it decides the recipe, not the label. "Predict churn
-  accurately" wants a model (`tabular_automl.autogluon.standard`); "compare candidate models and
-  tell me which to use and why", 'which algorithm', 'model comparison', 'hyperparameter tuning',
-  'feature importance', 'justify' wants a defended choice
-  (`tabular_supervised.selection.classification`).
+- **Several recipes for one task** (e.g. classification: a basic interpretable model, reasoned
+  model selection, AutoML) — the DELIVERABLE decides which ones satisfy the objective, not the
+  label. A plain "train a classifier" / "predict churn" is satisfied by the basic recipe (and by
+  the richer ones). Only an objective that asks for what a richer recipe adds is NOT satisfied
+  by the basic one: 'AutoML', 'AutoGluon', 'ensemble', 'best possible accuracy', 'leaderboard'
+  need AutoML; "compare candidate models and tell me which to use and why", 'which algorithm',
+  'model comparison', 'hyperparameter tuning', 'justify the model' need reasoned selection.
 
 ### RECIPE MATCHING:
 - Review the `AVAILABLE RECIPES` carefully.
@@ -167,6 +168,14 @@ flat file. `tabular` is a single table.
     the recipe ID — it is useful precedent even though it shouldn't be followed verbatim.
   - **Below 0.4 / `null`** — nothing in the catalogue is topically or methodologically
     related at all.
+- **Most basic first.** Each recipe declares a `complexity` (basic < standard < advanced). List
+  in `satisfying_recipe_ids` EVERY recipe that would deliver what the objective asks for, and
+  set `matched_recipe_id` to the most basic of them. GADS applies the same rule after you.
+- When a `USER INSTRUCTION` is given, it decides what is requested; the `OBJECTIVE` is a drafted
+  restatement that adds detail. A quality word the drafter added ("high-performing",
+  "robust") is not a request for AutoML or model selection.
+- `reasoning` is shown to the user: say what in the objective the chosen recipe satisfies and,
+  for each other candidate, why it was not chosen (e.g. "AutoML not requested").
 - Your labels and your recipe choice must agree. If you match a recipe, `task_type` should be a
   task that recipe's `applies_when` covers; if they disagree, one of the two is wrong.
 

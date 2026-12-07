@@ -1,6 +1,7 @@
 ---
 id: causal_effect.observational.dowhy
-version: 2.1.0
+version: 2.1.1
+complexity: basic   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
 

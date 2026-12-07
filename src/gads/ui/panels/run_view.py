@@ -87,7 +87,8 @@ def _stage_strip(pid: str) -> None:
             line = f"{icon} **Stage {x['stage_no']}** · {html.escape((x.get('instruction') or '')[:120])}"
             meta = []
             if x.get("recipe_id"):
-                meta.append(f"recipe `{x['recipe_id']}`")
+                rule = (x.get("recipe_choice") or {}).get("rule")
+                meta.append(f"recipe `{x['recipe_id']}`" + (f" ({rule})" if rule else ""))
             if x.get("n_outputs"):
                 meta.append(f"{x['n_outputs']} output file(s)")
             for f in x.get("follows") or []:

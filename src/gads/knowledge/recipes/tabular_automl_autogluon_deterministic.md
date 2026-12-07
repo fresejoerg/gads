@@ -1,6 +1,7 @@
 ---
 id: tabular_automl.autogluon.deterministic
-version: 1.2.1
+version: 1.2.2
+complexity: advanced   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
 
