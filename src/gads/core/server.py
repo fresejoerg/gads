@@ -1336,6 +1336,25 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                                   if f["name"] not in _earlier_out and not _stages.is_run_file(f["name"])]
             earlier_stages_ctx = _stages.earlier_stages_context(workspace_dir, stage_no)
 
+        def _follow_earlier_stages(_r):
+            """FOLLOW where the recipe supports it (approach_docs/042): swap in the nodes that
+            consume an earlier stage's output (recipe `consumes`). Otherwise unchanged."""
+            if _r is None or stage_no <= 1 or not getattr(_r, "consumes", None):
+                return _r
+            try:
+                from gads.core.knowledge import apply_consumes
+                _r2, _applied = apply_consumes(_r, _stages.available_kinds(workspace_dir, stage_no))
+                for _a in _applied:
+                    print(f"  [Stages] Recipe '{_r.id}' follows stage {_a['stage_no']}'s "
+                          f"{_a['kind']} ({_a['file']}): {', '.join(_a['replaced'])} -> {_a['node']}.",
+                          flush=True)
+                if _applied:
+                    _stages.update_record(workspace_dir, instruction_id, follows=_applied)
+                return _r2
+            except Exception as _fe:
+                print(f"  [Stages] follow skipped: {type(_fe).__name__}: {_fe}", flush=True)
+                return _r
+
         # Check sandbox health instead of full execute to avoid heavy state introspection hangs
         try:
             await asyncio.wait_for(executor.sandbox.health(), timeout=5.0)
@@ -1635,6 +1654,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     confidence=1.0,
                     reasoning=f"Deterministic route: spec pins recipe '{pinned.id}'. Router LLM call skipped."
                 )
+                pinned = _follow_earlier_stages(pinned)
                 knowledge_report = ReconciliationReport(
                     recipe_id=pinned.id,
                     rationale=pinned.rationale,
@@ -1816,6 +1836,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         recipe_info = "Recipe search disabled by user configuration. Proceeding with general data science reasoning."
 
                     if recipe:
+                        recipe = _follow_earlier_stages(recipe)
                         knowledge_report = ReconciliationReport(
                             recipe_id=recipe.id,
                             rationale=recipe.rationale,

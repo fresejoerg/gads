@@ -226,7 +226,31 @@ check(lr and (ws3 / lr["dir"] / "workflow_spec.md").exists() and not (ws3 / "wor
 check("plot.png" in stages.earlier_outputs(str(ws3), 2) and "data.csv" not in stages.earlier_outputs(str(ws3), 2),
       "legacy outputs vs data")
 
-print("\n5. stage list for the API")
+print("\n5. following an earlier stage (recipe provides/consumes)")
+from gads.core.knowledge import KnowledgeRegistry, apply_consumes  # noqa: E402
+kinds = stages.available_kinds(str(ws), 2)
+check(kinds.get("transformation_manifest", {}).get("file") == "eda_transformations.meta.json"
+      and kinds["transformation_manifest"]["stage_no"] == 1, "stage 1's manifest is available to stage 2", kinds)
+check(stages.available_kinds(str(ws), 1) == {}, "nothing is available to stage 1")
+reg = KnowledgeRegistry(str(ROOT / "src/gads/knowledge/recipes"))
+eda = reg.get_recipe("tabular_eda.descriptive.standard")
+check("transformation_manifest" in [x.kind for x in eda.provides], "the EDA recipe provides a manifest")
+for rid, replaced in (("binary_classification.tabular.standard", ["preprocessing_pipeline", "stratified_split"]),
+                      ("tabular_supervised.selection.classification", ["load_prepared_data"])):
+    rec = reg.get_recipe(rid)
+    new, applied = apply_consumes(rec, kinds)
+    ids = [t.id for t in new.dag]
+    produced_before = {v for t in rec.dag if t.id in replaced for v in t.produces}
+    node = next(t for t in new.dag if t.id == "follow_eda_manifest")
+    check(applied and applied[0]["replaced"] == sorted(replaced) and not set(replaced) & set(ids)
+          and produced_before <= set(node.produces), f"{rid}: follows the manifest", applied)
+    check(all(d in ids for t in new.dag for d in t.depends_on), f"{rid}: no dangling dependency")
+    check("eda_transformations.meta.json" in node.intent and "{file}" not in (node.fallback_call or ""),
+          f"{rid}: the node names the manifest file")
+    check([t.id for t in rec.dag] != ids and apply_consumes(rec, {})[0] is rec,
+          f"{rid}: the registry's recipe is untouched; no earlier stage = unchanged")
+
+print("\n6. stage list for the API")
 lst = stages.stage_list(pid)
 check([x["stage_no"] for x in lst] == [1, 2] and lst[0]["status"] == "completed"
       and lst[0]["recipe_id"] == "tabular_eda.descriptive.standard", "stage list", lst)

@@ -1,6 +1,6 @@
 ---
 id: tabular_supervised.selection.classification
-version: 1.5.1
+version: 1.6.0
 schema_version: 1
 author: gads-core
 
@@ -25,6 +25,27 @@ applies_when:
 # ——— SCHEMA CONTRACT ———
 requires:
   capabilities: [sklearn, pandas, matplotlib, optuna, skore]
+
+# ——— FOLLOWING AN EARLIER STAGE (approach_docs/042) ———
+consumes:
+  - kind: transformation_manifest
+    why: "an earlier EDA stage already decided imputation, encoding, scaling and the split; re-deciding them here would ignore it"
+    replaces: [load_prepared_data]
+    node:
+      id: follow_eda_manifest
+      intent: >
+        An earlier stage of this project (stage {stage_no}) explored this data and wrote a transformation manifest, `{file}`: per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split. FOLLOW it instead of deciding the preprocessing again: call `prep = gads_follow_manifest('{file}', task='classification')` (already defined; pass `target_column=` only if the manifest names none). It splits first, fits every transformation on the training partition only and writes transformed_<partition>.parquet.  Then bind `X_train = prep['X_train']; y_train = prep['y_train']; X_test = prep['X_test'];
+        y_test = prep['y_test']; n_train_rows = prep['n_train_rows']; n_features = prep['n_features']`,
+        and print the shapes. Do not split or transform again; the candidate pipelines still do
+        their own per-fold encoding of any column the manifest left as text.
+      worker_tier: T3
+      produces: [X_train, y_train, X_test, y_test, n_train_rows, n_features]
+      required_metrics: [n_train_rows, n_features]
+      attached_skills: []
+      fallback_native: gads_follow_manifest
+      fallback_call: "prep = gads_follow_manifest('{file}', task='classification'); X_train = prep['X_train']; y_train = prep['y_train']; X_test = prep['X_test']; y_test = prep['y_test']; n_train_rows = prep['n_train_rows']; n_features = prep['n_features']"
+      report:
+        title: Data and split as the EDA decided
 
 # ——— DAG TEMPLATE ———
 dag:

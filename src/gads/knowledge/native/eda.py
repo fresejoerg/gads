@@ -1049,3 +1049,105 @@ def gads_parse_dates(s, dayfirst=None, min_year=1900, max_year=2100):
     print(f"  [Dates] {getattr(s, 'name', '') or 'column'}: {report['n_parsed']}/{report['n_values']} parsed, "
           f"formats={formats}, order={order}, unparseable={report['n_unparseable']}")
     return out, report
+
+
+def gads_follow_manifest(manifest_path, target_column=None, task="classification",
+                         test_size=0.2, random_state=42):
+    """Follow an earlier EDA's transformation manifest to get modelling partitions.
+
+    The correctness primitive behind "follow the EDA" (approach_docs/042): a later stage
+    must apply the EDA's per-column decisions with the leakage-safe order (split first,
+    fit on train only) instead of re-deciding them. This:
+
+    1. reads the manifest; picks its source file (the only one, or the one whose columns
+       include the target when it describes several tables) and loads it from the
+       workspace (or `upstream/`);
+    2. if the manifest recommends no split, adds one (stratified on the target for
+       classification, random otherwise; `test_size`, `random_state`) so nothing is ever
+       fitted on rows that are later used for testing;
+    3. calls gads_apply_transformations, which writes transformed_<partition>.parquet;
+    4. returns the partitions as X/y.
+
+    Returns dict: X_train, y_train, X_test, y_test, X_val, y_val (None without a val
+    partition), X, y (train + test, for steps that want the whole modelling table),
+    target_column, source_file, split, outputs, n_train_rows, n_features.
+    """
+    import json
+    import os
+    import pandas as pd
+
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    files = manifest.get("files") or {}
+    if not files:
+        raise ValueError(f"{manifest_path} describes no files")
+    target = target_column or manifest.get("target_column")
+
+    def _find(name):
+        for p in (name, os.path.join("upstream", name), os.path.basename(name)):
+            if os.path.exists(p):
+                return p
+        return None
+
+    def _read(path):
+        if path.endswith(".parquet"):
+            return pd.read_parquet(path)
+        if path.endswith((".xlsx", ".xls")):
+            return pd.read_excel(path)
+        return pd.read_csv(path, sep="\t" if path.endswith(".tsv") else ",")
+
+    source, df = None, None
+    for name in files:
+        path = _find(name)
+        if path is None:
+            continue
+        frame = _read(path)
+        if len(files) == 1 or (target and target in frame.columns):
+            source, df = name, frame
+            break
+    if df is None:
+        raise FileNotFoundError(
+            f"none of the manifest's files {list(files)} (with target '{target}') is in the "
+            "workspace")
+    if not target or target not in df.columns:
+        raise ValueError(f"target column '{target}' not in {source}; pass target_column=")
+
+    if not manifest.get("split"):
+        is_clf = str(task).startswith("classif")
+        manifest["split"] = ({"method": "stratified", "stratify_by": target} if is_clf
+                             else {"method": "random"})
+        manifest["split"].update({"ratios": {"train": 1 - test_size, "val": 0.0, "test": test_size},
+                                  "random_state": random_state})
+        print(f"  [EDA] Manifest has no split: added {manifest['split']['method']} "
+              f"{1 - test_size:.0%}/{test_size:.0%} split (random_state={random_state}).")
+
+    result = gads_apply_transformations(df, manifest, source_file=source)
+    outs = result["outputs"]
+
+    def _xy(part):
+        p = outs.get(part)
+        if not p:
+            return None, None
+        frame = _read(p)
+        if len(frame) == 0:
+            return None, None
+        return frame.drop(columns=[target]), frame[target]
+
+    X_train, y_train = _xy("train")
+    X_test, y_test = _xy("test")
+    X_val, y_val = _xy("val")
+    if X_train is None or X_test is None:
+        raise ValueError(f"manifest split produced no train/test partitions: {list(outs)}")
+    common = [c for c in X_train.columns if c in X_test.columns]
+    X_train, X_test = X_train[common], X_test[common]
+    if X_val is not None:
+        X_val = X_val.reindex(columns=common)
+    print(f"  [EDA] Following {manifest_path} ({source}): X_train={X_train.shape} "
+          f"X_test={X_test.shape}" + (f" X_val={X_val.shape}" if X_val is not None else "")
+          + f" target='{target}'")
+    return {"X_train": X_train, "y_train": y_train, "X_test": X_test, "y_test": y_test,
+            "X_val": X_val, "y_val": y_val,
+            "X": pd.concat([X_train, X_test]), "y": pd.concat([y_train, y_test]),
+            "target_column": target, "source_file": source, "split": manifest["split"],
+            "outputs": outs, "n_train_rows": int(len(X_train)),
+            "n_features": int(X_train.shape[1])}

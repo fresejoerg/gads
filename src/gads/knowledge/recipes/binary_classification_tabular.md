@@ -1,6 +1,6 @@
 ---
 id: binary_classification.tabular.standard
-version: 1.4.0
+version: 1.5.0
 schema_version: 1
 author: gads-core
 
@@ -23,6 +23,26 @@ requires:
     - name: df
       kind: pandas.DataFrame
   capabilities: [sklearn, pandas, matplotlib, skore]
+
+# ——— FOLLOWING AN EARLIER STAGE (approach_docs/042) ———
+consumes:
+  - kind: transformation_manifest
+    why: "an earlier EDA stage already decided imputation, encoding, scaling and the split; re-deciding them here would ignore it"
+    replaces: [preprocessing_pipeline, stratified_split]
+    node:
+      id: follow_eda_manifest
+      intent: >
+        An earlier stage of this project (stage {stage_no}) explored this data and wrote a transformation manifest, `{file}`: per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split. FOLLOW it instead of deciding the preprocessing again: call `prep = gads_follow_manifest('{file}', task='classification')` (already defined; pass `target_column=` only if the manifest names none). It splits first, fits every transformation on the training partition only and writes transformed_<partition>.parquet.  Then bind `X_train = prep['X_train']; X_test = prep['X_test']; y_train = prep['y_train'];
+        y_test = prep['y_test']; X = prep['X']; y = prep['y']`, and print the shapes and the
+        positive-class rate in train and test. Do not impute, encode, scale or split again.
+      worker_tier: T3
+      depends_on: [check_target_balance]
+      produces: [X, y, X_train, X_test, y_train, y_test]
+      attached_skills: []
+      fallback_native: gads_follow_manifest
+      fallback_call: "prep = gads_follow_manifest('{file}', task='classification'); X_train = prep['X_train']; X_test = prep['X_test']; y_train = prep['y_train']; y_test = prep['y_test']; X = prep['X']; y = prep['y']"
+      report:
+        title: Data prepared as the EDA decided
 
 # ——— DAG TEMPLATE ———
 dag:

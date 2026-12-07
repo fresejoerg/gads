@@ -503,3 +503,31 @@ def stage_artifacts(session, project_id, tasks, instruction_id=None):
         elif a.created_at and a.created_at >= start and (end is None or a.created_at < end):
             out.append(a)
     return out
+
+
+def update_record(workspace: str, instruction_id: Any, **fields) -> None:
+    """Merge fields into a stage's record (fail-open)."""
+    try:
+        rec = record_for_instruction(workspace, instruction_id)
+        if rec is None:
+            return
+        rec.update(fields)
+        _write_record(workspace, os.path.basename(rec["dir"]), rec)
+    except Exception as e:  # noqa: BLE001
+        print(f"  [Stages] could not update record: {e}", flush=True)
+
+
+def available_kinds(workspace: str, stage_no: int) -> Dict[str, Dict[str, Any]]:
+    """Output kinds earlier stages left that still exist: {kind: {file, stage_no}}. The
+    latest stage that provided a kind wins."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in records(workspace):
+        n = int(r.get("stage_no") or 0)
+        if n >= stage_no or r.get("status") not in ("completed", None):
+            continue
+        for o in r.get("outputs") or []:
+            k, f = o.get("kind"), o.get("file")
+            if k and f and os.path.exists(os.path.join(workspace, f)):
+                if k not in out or out[k]["stage_no"] <= n:
+                    out[k] = {"file": f, "stage_no": n}
+    return out

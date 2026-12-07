@@ -1,6 +1,6 @@
 ---
 id: tabular_eda.relational.standard
-version: 1.1.0
+version: 1.2.0
 schema_version: 1
 author: gads-core
 
@@ -23,6 +23,15 @@ requires:
     - name: tables
       kind: dict[str, pandas.DataFrame]
   capabilities: [pandas, matplotlib, seaborn]
+
+# ——— FOR LATER STAGES (approach_docs/042) ———
+provides:
+  - kind: transformation_manifest
+    file: eda_transformations.meta.json
+    description: "per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split"
+  - kind: eda_summary
+    file: eda_summary.md
+    description: "narrative summary of the data and its problems"
 
 # ——— DAG TEMPLATE ———
 dag:

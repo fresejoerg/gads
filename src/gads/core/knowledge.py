@@ -75,6 +75,27 @@ class RecipeTask(BaseModel):
     #                     it produced evidence (auto-collapse applies to empty nodes anyway)
     report: Optional[Dict[str, Any]] = None
 
+class RecipeProvides(BaseModel):
+    """An output kind a recipe leaves for LATER STAGES of the project (approach_docs/042)."""
+    kind: str
+    file: str
+    description: str = ""
+
+
+class RecipeConsumes(BaseModel):
+    """How a recipe FOLLOWS an earlier stage's output of `kind` (approach_docs/042).
+
+    When an earlier stage of the project provided `kind`, the nodes in `replaces` are taken
+    out and `node` is put in at the first of them; later nodes that depended on a replaced
+    node depend on `node` instead. `node` must produce every variable the replaced nodes
+    produced, so the rest of the DAG is unchanged. Without such a stage the recipe runs as
+    written and the earlier stages are context only."""
+    kind: str
+    replaces: List[str]
+    node: RecipeTask
+    why: str = ""
+
+
 class Recipe(BaseModel):
     id: str
     version: str
@@ -84,6 +105,53 @@ class Recipe(BaseModel):
     dag: List[RecipeTask]
     invariants: List[str] = []
     rationale: str = ""
+    provides: List[RecipeProvides] = []
+    consumes: List[RecipeConsumes] = []
+
+
+def apply_consumes(recipe: "Recipe", available: Dict[str, Dict[str, Any]]):
+    """Return (recipe, applied) where `recipe` follows the earlier stages' outputs it consumes.
+
+    `available` maps an output kind to the earlier output that provides it ({file, stage_no,
+    ...}). The input recipe is never modified; `applied` lists {kind, file, stage_no,
+    replaced, node} for each substitution made."""
+    applied: List[Dict[str, Any]] = []
+    if not recipe or not recipe.consumes or not available:
+        return recipe, applied
+    dag = [t.model_copy(deep=True) for t in recipe.dag]
+    for c in recipe.consumes:
+        src = available.get(c.kind)
+        ids = [t.id for t in dag]
+        if not src or not c.replaces or not all(r in ids for r in c.replaces):
+            continue
+        replaced = set(c.replaces)
+        first = min(ids.index(r) for r in replaced)
+        node = c.node.model_copy(deep=True)
+        node.intent = (node.intent.replace("{file}", str(src.get("file")))
+                       .replace("{stage_no}", str(src.get("stage_no"))))
+        if node.fallback_call:
+            node.fallback_call = node.fallback_call.replace("{file}", str(src.get("file")))
+        # The new node depends on whatever the replaced nodes depended on (outside the set).
+        deps = []
+        for t in dag:
+            if t.id in replaced:
+                deps += [d for d in t.depends_on if d not in replaced and d not in deps]
+        node.depends_on = deps if not node.depends_on else node.depends_on
+        new_dag = []
+        for i, t in enumerate(dag):
+            if i == first:
+                new_dag.append(node)
+            if t.id in replaced:
+                continue
+            t.depends_on = [node.id if d in replaced else d for d in t.depends_on]
+            t.depends_on = list(dict.fromkeys(t.depends_on))
+            new_dag.append(t)
+        dag = new_dag
+        applied.append({"kind": c.kind, "file": src.get("file"), "stage_no": src.get("stage_no"),
+                        "replaced": sorted(replaced), "node": node.id})
+    if not applied:
+        return recipe, applied
+    return recipe.model_copy(update={"dag": dag}), applied
 
 class Skill(BaseModel):
     id: str
