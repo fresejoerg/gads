@@ -1095,6 +1095,37 @@ def _merge_metrics_json(workspace_dir: str, new_metrics: Dict[str, Any]):
     with open(metrics_path, "w") as f:
         json.dump(existing, f, indent=2)
 
+async def _drop_stale_run_files(executor, project_id: uuid.UUID, workspace_dir: str) -> None:
+    """Remove an earlier stage's run-level files from the SANDBOX's copy of the workspace
+    (approach_docs/042). begin_stage moves them out of the canonical workspace, but an
+    isolated sandbox (Modal, isolated_http) keeps its copy because the sync does not
+    propagate deletions, so stage-n code could read stage n-1's metrics.json or spec.
+    Only files absent from the canonical workspace are removed, so on a shared disk this is
+    a no-op and never touches the current stage's own files. Best-effort."""
+    from gads.core import stages as _st
+    try:
+        gone = [f for f in _st.RUN_FILES if not os.path.exists(os.path.join(workspace_dir, f))]
+        code = (
+            "import os as _o, glob as _g, fnmatch as _fn\n"
+            f"_gone = {gone!r}\n"
+            f"_keep = {sorted(os.listdir(workspace_dir))!r}\n"
+            "_n = 0\n"
+            "for _f in _gone + [x for x in _g.glob('applied_recipe_*.md') if x not in _keep]:\n"
+            "    if _o.path.isfile(_f) and not _o.path.islink(_f):\n"
+            "        _o.remove(_f); _n += 1\n"
+            "print(f'[Stages] removed {_n} stale run file(s) from the sandbox copy')\n"
+            "del _o, _g, _fn, _gone, _keep, _n\n"
+        )
+        res = await asyncio.wait_for(
+            executor.sandbox.execute(code, project_id=project_id, session_id=str(project_id)),
+            timeout=60.0)
+        line = next((l for l in (res.stdout or "").splitlines() if l.startswith("[Stages]")), "")
+        if line and not line.startswith("[Stages] removed 0"):
+            print(f"  {line}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"  [Stages] could not clean the sandbox copy: {type(e).__name__}: {e}", flush=True)
+
+
 async def _bind_spec_hints_in_kernel(executor, project_id, spec_hints: Dict[str, Any]) -> None:
     """Bind the spec's data constraints as real kernel variables.
 
@@ -2541,6 +2572,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             await _cleanup_stale_sessions(executor.sandbox, project_id, reset_current=_reset_kernel)
             # After the reset, so the bindings survive a replan that wiped the kernel.
             await _bind_spec_hints_in_kernel(executor, project_id, spec_hints)
+            if stage_no > 1 and workflow_attempt == 1:
+                await _drop_stale_run_files(executor, project_id, workspace_dir)
             for task_id in task_ids:
                 if await is_cancelled(): return
 
@@ -3685,7 +3718,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 _rid = (_ctx.get("recipe_id") if isinstance(_ctx, dict) else None)
                 _rec = registry.get_recipe(_rid) if _rid else None
                 await asyncio.to_thread(_stages.end_stage, project_id, instruction_id, _status,
-                                        _rid, list(getattr(_rec, "provides", None) or []))
+                                        _rid, [p.model_dump() for p in (getattr(_rec, "provides", None) or [])])
             except Exception as _st_exc:
                 print(f"  [Stages] stage record skipped: {type(_st_exc).__name__}: {_st_exc}", flush=True)
         # RUN SCORECARD (gads.eval): one code-only eval object per execution, written to

@@ -51,9 +51,10 @@ def _git_commit() -> Optional[str]:
         return None
 
 
-def _dial_row(project_id: str, path: Path = DIAL_LEDGER) -> Optional[Dict[str, Any]]:
+def _dial_row(project_id: str, path: Path = DIAL_LEDGER, stage: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """The run's dial-ledger record (last one wins), or None (the ledger is only written
-    for runs that reached the end of the pipeline)."""
+    for runs that reached the end of the pipeline). With `stage`, that stage's row (rows
+    without stage_no are stage 1, approach_docs/042)."""
     if not path.exists():
         return None
     row = None
@@ -64,7 +65,8 @@ def _dial_row(project_id: str, path: Path = DIAL_LEDGER) -> Optional[Dict[str, A
                     d = json.loads(line)
                 except Exception:
                     continue
-                if d.get("project_id") == project_id:
+                if d.get("project_id") == project_id and (
+                        stage is None or int(d.get("stage_no") or 1) == int(stage)):
                     row = d
     return row
 
@@ -175,7 +177,7 @@ def evaluate(rec: RunRecord, include_benchmark: bool = True) -> Dict[str, Any]:
             for name, ok, det in cs:
                 checks.append(Check(f"benchmark.{dim}.{name}", "benchmark", PASS if ok else FAIL, det))
 
-    dial = _dial_row(rec.project_id)
+    dial = _dial_row(rec.project_id, stage=rec.stage_no)
     critique = rec.stage_tasks("Critique")
     cv = rec.stage_tasks("CompletenessVerifier")
     attribution = node_attribution(rec.tasks)

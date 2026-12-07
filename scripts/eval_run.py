@@ -49,7 +49,8 @@ def _line(ev):
     a = ev.get("attribution") or {}
     bench = f" bench={b['verdict']} {b['passed']}/{b['total']}" if b else ""
     pam = a.get("pass_at_model")
-    return (f"{ev['project_id'][:8]}  {ev['verdict']:<13} crit {c['pass']}/{sum(c.values())}"
+    st = f" s{ev['stage_no']}" if ev.get("stage_no") and ev.get("stage_no") != 1 else ""
+    return (f"{ev['project_id'][:8]}{st}  {ev['verdict']:<13} crit {c['pass']}/{sum(c.values())}"
             f" (fail {c['fail']}, n/a {c['not_evaluable']})  {r['terminal_state']:<11}"
             f" att={r['workflow_attempts']} nodes={r['exec_nodes']} pass@model={pam}{bench}"
             f"  {(ev['name'] or '')[:40]}")
@@ -71,12 +72,21 @@ def main():
 
     pids = _resolve([] if args.all else args.projects)
     tally, parity_bad, parity_n, errors = {}, [], 0, 0
+    from gads.core.stages import stage_list
+    jobs = []
     for pid in pids:
         try:
-            ev = evaluate_run(pid)
+            n = len(stage_list(pid))
+        except Exception:
+            n = 0
+        # One scorecard per stage (approach_docs/042); a single-stage project keeps <pid>.json.
+        jobs += [(pid, s) for s in range(1, n + 1)] if n > 1 else [(pid, None)]
+    for pid, stage in jobs:
+        try:
+            ev = evaluate_run(pid, stage=stage)
         except Exception as e:
             errors += 1
-            print(f"{pid[:8]}  ERROR {type(e).__name__}: {e}")
+            print(f"{pid[:8]}{f' s{stage}' if stage else ''}  ERROR {type(e).__name__}: {e}")
             continue
         tally[ev["verdict"]] = tally.get(ev["verdict"], 0) + 1
         if not args.no_write:
@@ -89,7 +99,7 @@ def main():
         if args.show:
             print(json.dumps(ev, indent=1))
         if args.parity:
-            row = _dial_row(pid)
+            row = _dial_row(pid, stage=stage)
             if row:
                 parity_n += 1
                 keys = ("exec_nodes", "attempted_nodes", "model_pass", "fallback_pass",
@@ -103,7 +113,7 @@ def main():
                 if diff:
                     parity_bad.append((pid, diff, ev["run"]["excluded_followup_tasks"]))
 
-    print(f"\n{len(pids)} run(s): " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items()))
+    print(f"\n{len(jobs)} run(s): " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items()))
           + (f", errors={errors}" if errors else ""))
     if args.parity:
         print(f"parity vs dial ledger: {parity_n - len(parity_bad)}/{parity_n} rows match")

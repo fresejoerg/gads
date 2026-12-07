@@ -1068,6 +1068,9 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
     3. calls gads_apply_transformations, which writes transformed_<partition>.parquet;
     4. returns the partitions as X/y.
 
+    The target is `target_column`, else the spec's `target_column` bound in the kernel,
+    else the manifest's.
+
     Returns dict: X_train, y_train, X_test, y_test, X_val, y_val (None without a val
     partition), X, y (train + test, for steps that want the whole modelling table),
     target_column, source_file, split, outputs, n_train_rows, n_features.
@@ -1081,7 +1084,10 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
     files = manifest.get("files") or {}
     if not files:
         raise ValueError(f"{manifest_path} describes no files")
-    target = target_column or manifest.get("target_column")
+    # The stage's own spec wins (bound in the kernel as `target_column`), then the manifest.
+    # An EDA without modelling intent (e.g. the relational one) records no target.
+    target = (target_column or globals().get("target_column")
+              or manifest.get("target_column"))
 
     def _find(name):
         for p in (name, os.path.join("upstream", name), os.path.basename(name)):
