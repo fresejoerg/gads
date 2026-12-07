@@ -26,7 +26,7 @@ import httpx
 import streamlit as st
 
 # Server-side calls and the caller identity go through ui/api.py (token forwarding, cache keys).
-from gads.ui.api import BACKEND_URL, caller_key, client as _client  # noqa: E402
+from gads.ui.api import BACKEND_URL, caller_key, client as _client, project_stages  # noqa: E402
 
 # Shared tokens (status palette, icons, badge) live in ui/theme.py so the Workspace and
 # this view read as one system. Text never gets a fixed colour; see theme.py.
@@ -55,13 +55,16 @@ def _get(path: str, params: Optional[dict] = None, timeout: float = 60.0):
 
 # Every cached fetch takes `who` (api.caller_key): st.cache_data is shared by all sessions.
 @st.cache_data(ttl=30, show_spinner=False)
-def _fetch_trace(project_id: str, nonce: int, who: str):
-    return _get(f"/projects/{project_id}/trace", {"fresh": "true" if nonce else "false"})
+def _fetch_trace(project_id: str, nonce: int, who: str, stage: Optional[int] = None):
+    params = {"fresh": "true" if nonce else "false"}
+    if stage:
+        params["stage"] = stage
+    return _get(f"/projects/{project_id}/trace", params)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _fetch_call(project_id: str, span_id: str, who: str):
-    return _get(f"/projects/{project_id}/trace/calls/{span_id}")
+def _fetch_call(project_id: str, span_id: str, who: str, stage: Optional[int] = None):
+    return _get(f"/projects/{project_id}/trace/calls/{span_id}", {"stage": stage} if stage else None)
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -160,9 +163,10 @@ def render_trace_view(current_project_id: Optional[str]) -> None:
     if pid is None:
         return
     nonce_key = f"trace_nonce_{pid}"
+    stage = _stage_selector(pid)
 
     with st.spinner("Assembling trace from Postgres, MLflow and the scorecard…"):
-        data, err = _fetch_trace(pid, st.session_state.get(nonce_key, 0), caller_key())
+        data, err = _fetch_trace(pid, st.session_state.get(nonce_key, 0), caller_key(), stage)
     if err or not data:
         st.error(f"Could not load the trace: {err}")
         return
@@ -183,6 +187,22 @@ def render_trace_view(current_project_id: Optional[str]) -> None:
         _scorecard(data)
     with t_raw:
         _raw(data, pid)
+
+
+def _stage_selector(pid: str) -> Optional[int]:
+    """A project with several stages (approach_docs/042) has one trace per stage; pick one.
+    None for a single-stage project (the backend's default is the latest stage)."""
+    stages = project_stages(pid)
+    key = f"trace_stage_{pid}"
+    if len(stages) < 2:
+        st.session_state[key] = None
+        return None
+    nums = [x["stage_no"] for x in stages]
+    labels = {x["stage_no"]: f"Stage {x['stage_no']}: {(x.get('instruction') or '')[:70]}"
+              + (f" · {x['recipe_id']}" if x.get("recipe_id") else "") for x in stages}
+    if st.session_state.get(key) not in nums:
+        st.session_state[key] = nums[-1]
+    return st.selectbox("Stage", nums, key=key, format_func=labels.get)
 
 
 _SORTS = {
@@ -798,7 +818,7 @@ def _calls_tab(data: Dict[str, Any], pid: str) -> None:
 
 def _call_body(pid: str, span_id: str, inline: bool = False) -> None:
     with st.spinner("Loading prompt and response from MLflow…"):
-        body, err = _fetch_call(pid, span_id, caller_key())
+        body, err = _fetch_call(pid, span_id, caller_key(), st.session_state.get(f"trace_stage_{pid}"))
     if err or not body:
         st.error(f"Could not load the call: {err}")
         return

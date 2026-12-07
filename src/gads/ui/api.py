@@ -141,3 +141,13 @@ def _cached(fn):
 def _project_details_cached(project_id, who):
     """`who` (caller_key) keys the shared cache per user; the request itself carries the token."""
     return api_get(f"/projects/{project_id}")
+
+
+def project_stages(project_id):
+    """GET /projects/{id}/stages (approach_docs/042): [] for none or on error."""
+    return (_project_stages_cached(str(project_id), caller_key()) or []) if project_id else []
+
+
+@_cached
+def _project_stages_cached(project_id, who):
+    return api_get(f"/projects/{project_id}/stages")

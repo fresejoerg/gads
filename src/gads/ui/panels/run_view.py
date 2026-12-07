@@ -12,7 +12,8 @@ from datetime import datetime
 import streamlit as st
 from streamlit_ace import st_ace
 
-from gads.ui.api import PUBLIC_BACKEND_URL, api_get, api_post, project_details, workspace_entries, workspace_files
+from gads.ui.api import (PUBLIC_BACKEND_URL, api_get, api_post, project_details, project_stages,
+                         workspace_entries, workspace_files)
 from gads.ui.theme import STATUS_ICON, chip, elapsed
 
 ORCHESTRATOR_ROLES = {"System", "DataAnalyzer", "SpecDrafter", "Router", "Planner", "PlanCritique",
@@ -65,6 +66,37 @@ def render_project_header(details) -> None:
     if last_state.get("disable_recipes"):
         chips.append(chip("no recipes"))
     st.markdown("".join(chips), unsafe_allow_html=True)
+    _stage_strip(pid)
+
+
+_STAGE_STATUS_ICON = {"completed": ":green[:material/check_circle:]", "failed": ":red[:material/error:]",
+                      "halted": ":orange[:material/pause_circle:]", "cancelled": ":gray[:material/cancel:]",
+                      "running": ":blue[:material/progress_activity:]"}
+
+
+def _stage_strip(pid: str) -> None:
+    """The project's stages (approach_docs/042), shown once there are two or more."""
+    stages = project_stages(pid)
+    if len(stages) < 2:
+        return
+    with st.expander(f"{len(stages)} stages", expanded=False, icon=":material/stacks:"):
+        for x in stages:
+            icon = _STAGE_STATUS_ICON.get(x.get("status") or "", ":gray[:material/radio_button_unchecked:]")
+            line = f"{icon} **Stage {x['stage_no']}** · {html.escape((x.get('instruction') or '')[:120])}"
+            meta = []
+            if x.get("recipe_id"):
+                meta.append(f"recipe `{x['recipe_id']}`")
+            if x.get("n_outputs"):
+                meta.append(f"{x['n_outputs']} output file(s)")
+            for f in x.get("follows") or []:
+                meta.append(f"follows stage {f.get('stage_no')}'s {f.get('kind', '').replace('_', ' ')}")
+            links = x.get("links") or {}
+            if links.get("rerun_of"):
+                r = links["rerun_of"]
+                meta.append(f"re-run of project `{str(r.get('project_id', ''))[:8]}` stage {r.get('stage_no')}")
+            for r in links.get("reruns") or []:
+                meta.append(f"re-run in project `{str(r.get('project_id', ''))[:8]}` stage {r.get('stage_no')}")
+            st.markdown(line + ("  \n" + " · ".join(meta) if meta else ""))
 
 
 # ----------------------------------------------------------------------------- composer
@@ -224,6 +256,35 @@ def _large_dataset_rows(details) -> int:
     return max((s.get("row_count", 0) or 0 for s in schemas.values()), default=0)
 
 
+def _add_stage_form(details) -> None:
+    s = st.session_state
+    pid = s.current_project_id
+    running = bool(((details or {}).get("project") or {}).get("is_running"))
+    stages = project_stages(pid)
+    n_next = (max((x["stage_no"] for x in stages), default=1) + 1) if stages else 2
+    text = st.text_area("Stage instruction", height=110, key="stage_text", label_visibility="collapsed",
+                        placeholder="What should the next stage do? e.g. train a classification model "
+                                    "for the income class")
+    st.info(f"GADS will start a new task (stage {n_next}) based on these instructions, considering the "
+            "current state of the workspace: the data and everything the earlier stages produced. "
+            "It picks the recipe for the new instruction and follows earlier results where that recipe "
+            "supports it. The earlier stages' reports stay available.", icon=":material/stacks:")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        with st.container(horizontal=True, vertical_alignment="center", width="content",
+                          gap="medium", key="stage_opts"):
+            s.fast_mode = st.toggle("Fast mode", value=s.fast_mode, key="stage_fast",
+                                    help="Subsample large datasets to 50K rows to prevent execution timeouts.")
+            s.disable_recipes = st.toggle("Disable recipes", value=s.disable_recipes, key="stage_norecipe",
+                                          help="Run the raw instruction without a recipe.")
+        st.space("stretch")
+        if st.button("Add stage", key="btn_add_stage", type="primary", icon=":material/playlist_add:",
+                     disabled=running, help="Wait for the current run to finish." if running else None):
+            if not (text or "").strip():
+                st.warning("Enter an instruction for the new stage first.")
+            else:
+                _launch(text.strip())
+
+
 def render_composer(details) -> None:
     s = st.session_state
     pid = s.current_project_id
@@ -233,10 +294,12 @@ def render_composer(details) -> None:
         # Follow-up lane (approach_docs/020) is distinct from a launch on purpose: a launch
         # re-runs the full pipeline; a follow-up runs ONE instruction against the live kernel
         # and appends its output to the dashboard. Only offered once there are results.
+        # On a project with results, a new launch is a new STAGE (approach_docs/042): it
+        # routes to the recipe for its own instruction and sees the workspace as it is now.
         mode = "New run"
         with st.container(horizontal=True, vertical_alignment="center"):
             if has_results:
-                mode = st.radio("Composer mode", ["New run", "Follow-up"], horizontal=True,
+                mode = st.radio("Composer mode", ["Add stage", "Follow-up"], horizontal=True,
                                 key="composer_mode", label_visibility="collapsed")
             else:
                 st.markdown("**New run**")
@@ -246,7 +309,9 @@ def render_composer(details) -> None:
                                                help="Pick a spec document to load or launch."):
                 _spec_picker()
 
-        if mode == "Follow-up":
+        if mode == "Add stage":
+            _add_stage_form(details)
+        elif mode == "Follow-up":
             fu_text = st.text_area(
                 "Follow-up instruction",
                 placeholder="Ask a question about these results, e.g. do error analysis on the "
@@ -497,6 +562,22 @@ def _activity(details) -> None:
 DASHBOARD = "final_dashboard.html"
 
 
+def _report_stage_path(pid: str):
+    """(dashboard path, label) for the stage chosen in the report; the root dashboard for a
+    single-stage project or the latest stage."""
+    stages = [x for x in project_stages(pid) if x.get("dashboard")]
+    if len(stages) < 2:
+        return DASHBOARD
+    nums = [x["stage_no"] for x in stages]
+    key = f"report_stage_{pid}"
+    if st.session_state.get(key) not in nums:
+        st.session_state[key] = nums[-1]
+    by = {x["stage_no"]: x for x in stages}
+    n = st.segmented_control("Stage", nums, key=key, format_func=lambda k: f"Stage {k}",
+                             label_visibility="collapsed")
+    return by[n or nums[-1]]["dashboard"]
+
+
 def _report(pid: str) -> None:
     """The run's final_dashboard.html, embedded.
 
@@ -506,13 +587,17 @@ def _report(pid: str) -> None:
     download links work. The size goes into the URL so a rebuilt dashboard (follow-up,
     rebuild_dashboard) reloads instead of showing a cached copy.
     """
-    entry = next((f for f in workspace_entries(pid) if f["name"] == DASHBOARD), None)
+    path = _report_stage_path(pid)
+    if path == DASHBOARD:
+        entry = next((f for f in workspace_entries(pid) if f["name"] == DASHBOARD), None)
+    else:  # an earlier stage's archived report: it no longer changes
+        entry = {"size_mb": 0.0}
     if not entry:
         st.caption("No dashboard yet: it is written when the run reaches reporting.")
         return
-    url = f"{PUBLIC_BACKEND_URL}/projects/{pid}/files/{DASHBOARD}"
+    url = f"{PUBLIC_BACKEND_URL}/projects/{pid}/files/{path}"
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.caption(f"{DASHBOARD} · {entry['size_mb']:.1f} MB", width="stretch")
+        st.caption(f"{path}" + (f" · {entry['size_mb']:.1f} MB" if entry["size_mb"] else ""), width="stretch")
         height = st.select_slider("Height", options=[600, 800, 1000, 1400], value=st.session_state.get("report_h", 1000),
                                   key="report_h", label_visibility="collapsed", width=220,
                                   format_func=lambda h: f"{h}px")

@@ -223,6 +223,8 @@ class InstructionRead(BaseModel):
     project_id: uuid.UUID
     content: str
     created_at: datetime
+    kind: Optional[str] = None      # stage | followup (approach_docs/042); None = legacy
+    stage_no: Optional[int] = None
 
     class Config:
         from_attributes = True

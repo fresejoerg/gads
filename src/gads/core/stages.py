@@ -191,8 +191,16 @@ def stage_list(project_id) -> List[Dict[str, Any]]:
     recs = {str(r.get("instruction_id")): r for r in records(ws)}
     out = []
     with Session(engine) as s:
-        for i, ins in enumerate(_stage_instructions(s, project_id), start=1):
+        rows = _stage_instructions(s, project_id)
+        for i, ins in enumerate(rows, start=1):
             rec = recs.get(str(ins.id)) or {}
+            # The latest stage's report is the root dashboard (follow-ups rebuild it there);
+            # an earlier stage's is its archived copy.
+            dash = None
+            if i == len(rows) and os.path.isfile(os.path.join(ws, "final_dashboard.html")):
+                dash = "final_dashboard.html"
+            elif rec.get("dir") and os.path.isfile(os.path.join(ws, rec["dir"], "final_dashboard.html")):
+                dash = f"{rec['dir']}/final_dashboard.html"
             out.append({
                 "stage_no": ins.stage_no or i,
                 "instruction_id": str(ins.id),
@@ -205,6 +213,9 @@ def stage_list(project_id) -> List[Dict[str, Any]]:
                 "archived": bool(rec.get("archived")),
                 "inherited_from": rec.get("inherited_from"),
                 "n_outputs": len(rec.get("outputs") or []),
+                "follows": rec.get("follows") or [],
+                "dashboard": dash,
+                "latest": i == len(rows),
             })
     return out
 
