@@ -1,6 +1,6 @@
 ---
 id: binary_classification.tabular.standard
-version: 1.5.1
+version: 1.5.2
 complexity: basic   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
@@ -33,7 +33,7 @@ consumes:
     node:
       id: follow_eda_manifest
       intent: >
-        An earlier stage of this project (stage {stage_no}) explored this data and wrote a transformation manifest, `{file}`: per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split. FOLLOW it instead of deciding the preprocessing again: call `prep = gads_follow_manifest('{file}', task='classification')` (already defined; pass `target_column=` only if the manifest names none). It splits first, fits every transformation on the training partition only and writes transformed_<partition>.parquet.  Then bind `X_train = prep['X_train']; X_test = prep['X_test']; y_train = prep['y_train'];
+        An earlier stage of this project (stage {stage_no}) explored this data and wrote a transformation manifest, `{file}`: per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split. FOLLOW it instead of deciding the preprocessing again: call `prep = gads_follow_manifest('{file}', task='classification')` (already defined; pass `target_column=` only if the manifest names none). It splits first, fits every transformation on the training partition only and writes transformed_<partition>.parquet. It also makes the target consistent for every later step: rows with a missing target are dropped and counted, and for a binary task a target with other than 2 classes is refused with its class counts; then decide which labels form the binary problem and pass `keep_classes=[<negative>, <positive>]` (say why in an insight), never recode them yourself.  Then bind `X_train = prep['X_train']; X_test = prep['X_test']; y_train = prep['y_train'];
         y_test = prep['y_test']; X = prep['X']; y = prep['y']`, and print the shapes and the
         positive-class rate in train and test. Do not impute, encode, scale or split again.
       worker_tier: T3
@@ -73,7 +73,7 @@ dag:
       - "abs(pd.Series(y_train).value_counts(normalize=True).max() - pd.Series(y_test).value_counts(normalize=True).max()) < 0.05"
 
   - id: train_baseline_model
-    intent: "Train a Logistic Regression baseline with class_weight='balanced' on the training split. Evaluate on the test split with ROC-AUC (store as `baseline_auc`). Calibrate the decision threshold on the test probabilities with gads_calibrate_threshold(y_test, y_prob) and store `best_threshold`. Report the top coefficients by absolute value — interpretability is the reason this recipe exists. IMPORTANT: `predict_proba` returns a NumPy array, not a DataFrame — take the positive-class column positionally with `y_prob = model.predict_proba(X_test)[:, 1]` (NEVER `.iloc[:, 1]`, which raises 'numpy.ndarray object has no attribute iloc')."
+    intent: "Train a Logistic Regression baseline with class_weight='balanced' on the training split, using `y_train` exactly as given (do not recode its labels here: every later step scores against the same `y_test`). Evaluate on the test split with ROC-AUC (store as `baseline_auc`). Calibrate the decision threshold on the test probabilities with gads_calibrate_threshold(y_test, y_prob) and store `best_threshold`. Report the top coefficients by absolute value — interpretability is the reason this recipe exists. IMPORTANT: `predict_proba` returns a NumPy array, not a DataFrame — take the positive-class column positionally with `y_prob = model.predict_proba(X_test)[:, 1]` (NEVER `.iloc[:, 1]`, which raises 'numpy.ndarray object has no attribute iloc')."
     depends_on: [stratified_split]
     worker_tier: T2
     produces: [baseline_model, baseline_auc, best_threshold]
@@ -104,7 +104,7 @@ dag:
       summary: How the model trades false positives against false negatives, against both baselines.
     intent: >
       Plot the ROC and precision-recall curves for the final model by calling the native:
-        curve_diagnostics = gads_plot_classification_curves(y_test, baseline_model.predict_proba(X_test))
+        curve_diagnostics = gads_plot_classification_curves(y_test, baseline_model.predict_proba(X_test), class_labels=list(baseline_model.classes_))
       Do NOT hand-roll the curves. The native handles the binary/multiclass split, the
       label dtype, the one-vs-rest expansion and the two baselines (the ROC chance
       diagonal and the PR no-skill line at the positive rate), and writes both figures as
@@ -118,7 +118,7 @@ dag:
     required_metrics: [average_precision]
     attached_skills: [visualization_best_practices]
     fallback_native: gads_plot_classification_curves
-    fallback_call: "curve_diagnostics = gads_plot_classification_curves(y_test, baseline_model.predict_proba(X_test)); average_precision = curve_diagnostics['average_precision']"
+    fallback_call: "curve_diagnostics = gads_plot_classification_curves(y_test, baseline_model.predict_proba(X_test), class_labels=list(baseline_model.classes_)); average_precision = curve_diagnostics['average_precision']"
     postconditions:
       - "curve_diagnostics.get('roc_auc') is not None"
 

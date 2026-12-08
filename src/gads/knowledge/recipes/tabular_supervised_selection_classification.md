@@ -1,6 +1,6 @@
 ---
 id: tabular_supervised.selection.classification
-version: 1.6.1
+version: 1.6.2
 complexity: advanced   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
@@ -35,7 +35,7 @@ consumes:
     node:
       id: follow_eda_manifest
       intent: >
-        An earlier stage of this project (stage {stage_no}) explored this data and wrote a transformation manifest, `{file}`: per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split. FOLLOW it instead of deciding the preprocessing again: call `prep = gads_follow_manifest('{file}', task='classification')` (already defined; pass `target_column=` only if the manifest names none). It splits first, fits every transformation on the training partition only and writes transformed_<partition>.parquet.  Then bind `X_train = prep['X_train']; y_train = prep['y_train']; X_test = prep['X_test'];
+        An earlier stage of this project (stage {stage_no}) explored this data and wrote a transformation manifest, `{file}`: per-column imputation, scaling, encoding and drop decisions, the target column and the recommended split. FOLLOW it instead of deciding the preprocessing again: call `prep = gads_follow_manifest('{file}', task='classification')` (already defined; pass `target_column=` only if the manifest names none). It splits first, fits every transformation on the training partition only and writes transformed_<partition>.parquet. It also makes the target consistent for every later step: rows with a missing target are dropped and counted, and for a binary task a target with other than 2 classes is refused with its class counts; then decide which labels form the binary problem and pass `keep_classes=[<negative>, <positive>]` (say why in an insight), never recode them yourself.  Then bind `X_train = prep['X_train']; y_train = prep['y_train']; X_test = prep['X_test'];
         y_test = prep['y_test']; n_train_rows = prep['n_train_rows']; n_features = prep['n_features']`,
         and print the shapes. Do not split or transform again; the candidate pipelines still do
         their own per-fold encoding of any column the manifest left as text.

@@ -495,6 +495,29 @@ def stage_tasks(session, project_id, instruction_id=None, include_followups: boo
     return [t for t in tasks if t.instruction_id == ins.id or t.instruction_id in fu_ids]
 
 
+# Workflow tasks that are pipeline agents, not the stage's own work.
+_PIPELINE_AGENTS = {"System", "DataAnalyzer", "DataSampler", "SpecDrafter", "Router", "Planner",
+                    "PlanCritique", "CompletenessVerifier", "Synthesizer", "Critique"}
+
+
+def latest_stage_model(session, project_id) -> Optional[str]:
+    """The model that most recently did the latest stage's actual work: its last completed
+    execution step (not a pipeline agent, not a follow-up). A cloud-fallback step counts as
+    the cloud model it escalated to; a native step (no model) is skipped. None when the
+    stage has no such step."""
+    tasks = stage_tasks(session, project_id, include_followups=False)
+    for t in sorted(tasks, key=lambda x: x.created_at or datetime.min, reverse=True):
+        if t.status != "completed" or (t.assigned_to or "") in _PIPELINE_AGENTS:
+            continue
+        used = str((t.result_json or {}).get("model_used") or t.assigned_to or "")
+        if used.startswith("cloud_fallback:"):
+            used = used.split(":", 1)[1]
+        if not used or used.startswith("native") or used.startswith("none"):
+            continue
+        return used
+    return None
+
+
 def stage_artifacts(session, project_id, tasks, instruction_id=None):
     """Artifacts of a stage: those stamped with one of its tasks, plus unstamped ones created
     during it (artifacts from before the provenance stamp)."""

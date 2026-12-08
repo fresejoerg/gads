@@ -317,6 +317,29 @@ check(not (ws / "stages" / lst_b[0]["dir"].split("/")[-1] / "x").exists()
       and stages.record_for_instruction(str(ws), i1).get("instruction_id") == str(i1),
       "the source project's records are untouched")
 
+# --- latest_stage_model: the admin follow-up's default model ----------------------------
+from types import SimpleNamespace as _N  # noqa: E402
+_t0 = datetime(2026, 12, 8)
+
+
+def _T(i, who, used=None, status="completed"):
+    return _N(created_at=_t0 + timedelta(minutes=i), assigned_to=who, status=status,
+              result_json={"model_used": used} if used else {})
+
+
+_real_stage_tasks = stages.stage_tasks
+for _name, _tasks, _want in [
+    ("cloud coder, then pipeline agents", [_T(1, "m-cloud", "m-cloud"), _T(2, "Synthesizer", "x"), _T(3, "System")], "m-cloud"),
+    ("a native step is skipped", [_T(1, "local_model", "local_model"), _T(2, "local_model", "native_fallback:gads_x")], "local_model"),
+    ("cloud fallback counts as its cloud model", [_T(1, "local_model", "cloud_fallback:m-c")], "m-c"),
+    ("failed step skipped", [_T(1, "m-a", "m-a"), _T(2, "m-b", status="failed")], "m-a"),
+    ("only pipeline agents: None", [_T(1, "Planner", "none (deterministic)")], None),
+]:
+    stages.stage_tasks = lambda s, p, include_followups=True, _t=_tasks: _t
+    _got = stages.latest_stage_model(None, None)
+    check(_got == _want, f"latest_stage_model: {_name}", _got)
+stages.stage_tasks = _real_stage_tasks
+
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"\n{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILURE(S): ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)

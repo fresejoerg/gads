@@ -100,6 +100,11 @@ async def run_followup(project_id: uuid.UUID, instruction_id: uuid.UUID, task_id
         proj = s.get(Project, project_id)
         if proj and proj.last_state_json and "__schemas__" in proj.last_state_json:
             executor.file_schemas = proj.last_state_json["__schemas__"]
+        # The Coder runs on the model the endpoint chose and stored on the task. Without
+        # this it kept CodeGeneratorAgent's default, local_model, whatever was chosen.
+        _t = s.get(Task, task_id)
+        if _t is not None and _t.assigned_to:
+            executor.coder.model = _t.assigned_to
 
     # 1. Kernel — rehydrate so the follow-up can build on the run's fitted state.
     kernel: Dict[str, Any] = {"status": "skipped", "variables": {}}

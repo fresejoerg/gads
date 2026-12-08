@@ -849,7 +849,30 @@ async def create_followup(project_id: uuid.UUID, req: FollowUpRequest,
         raise HTTPException(status_code=400, detail="objective is required")
     _fu_owner = tenancy.owner_of_project(project_id)
     require_model_keys(_fu_owner)
-    await require_home_model(_fu_owner, always_local=_fu_owner.is_admin)
+    # The admin's follow-up runs on the model that most recently did the latest stage's
+    # actual work (e.g. the cloud Coder of a cloud stage), still served by the proxy;
+    # local_model only when that was local or nothing qualifies. Testers keep their own
+    # key-filtered default below.
+    _stage_model = None
+    if _fu_owner.is_admin:
+        from gads.core import stages as _stages_mod
+        with Session(engine) as _s:
+            _stage_model = _stages_mod.latest_stage_model(_s, project_id)
+        if _stage_model and _stage_model != "local_model":
+            try:
+                with run_settings_scope(run_settings_for(project_id)):
+                    _h = await get_model_hierarchy(force_cloud=True)
+                _served = {m for t in _h.values() for m in (t.get("models") or [])}
+            except Exception:
+                _served = set()
+            if _stage_model not in _served:
+                print(f"  [FollowUp] stage model {_stage_model} is not served now; "
+                      f"using the default.", flush=True)
+                _stage_model = None
+        if (_stage_model or "local_model") == "local_model":
+            await require_home_model(_fu_owner, always_local=True)
+    else:
+        await require_home_model(_fu_owner)
 
     workspace_dir = f"{WORKSPACE_ROOT}/{project_id}"
     with Session(engine) as session:
@@ -891,8 +914,14 @@ async def create_followup(project_id: uuid.UUID, req: FollowUpRequest,
                 raise HTTPException(status_code=400, detail=str(e))
             tier_default = next((_h[t]["models"][0] for t in ("T2", "T3", "T1")
                                  if _h.get(t, {}).get("models")), tier_default)
-        with run_settings_scope(run_settings_for(project_id)):
-            model = resolve_stage_model("Coder", tier_default)
+        if _stage_model:
+            # Deliberately not passed through resolve_stage_model: the current routing
+            # settings may differ from the ones the stage ran under, and the follow-up
+            # continues that stage's work.
+            model = _stage_model
+        else:
+            with run_settings_scope(run_settings_for(project_id)):
+                model = resolve_stage_model("Coder", tier_default)
         task = Task(project_id=project_id, instruction_id=instruction.id,
                     description=objective, assigned_to=model,
                     status="pending", heartbeat=datetime.now())
@@ -1191,7 +1220,27 @@ async def _drop_stale_run_files(executor, project_id: uuid.UUID, workspace_dir: 
         print(f"  [Stages] could not clean the sandbox copy: {type(e).__name__}: {e}", flush=True)
 
 
-async def _bind_spec_hints_in_kernel(executor, project_id, spec_hints: Dict[str, Any]) -> None:
+def _run_task_type(spec_hints: Dict[str, Any], intent: Any,
+                   intent_from_pin: bool = False) -> Optional[str]:
+    """The run's canonical task label for natives (`task_type` in the kernel): the spec's own
+    `taxonomy.task` first, else the Router's label. None when the only label is a pinned
+    multi-task recipe's FIRST one (`intent_from_pin`): one recipe covers binary and
+    multiclass, and a guessed "binary" would make gads_follow_manifest steer a multiclass
+    target into two classes."""
+    from gads.core import taxonomy as _tx
+    tx = spec_hints.get("taxonomy") if isinstance(spec_hints.get("taxonomy"), dict) else {}
+    declared = tx.get("task")
+    if isinstance(declared, list):
+        declared = declared[0] if len(declared) == 1 else None   # several: ambiguous, skip
+    label = declared or (None if intent_from_pin else getattr(intent, "task_type", None))
+    try:
+        return _tx.canonical_task(label) if label else None
+    except Exception:
+        return None
+
+
+async def _bind_spec_hints_in_kernel(executor, project_id, spec_hints: Dict[str, Any],
+                                     task_type: Optional[str] = None) -> None:
     """Bind the spec's data constraints as real kernel variables.
 
     These constraints reach the MODEL as prose — the compiler appends "SAMPLING CONSTRAINT:
@@ -1212,6 +1261,10 @@ async def _bind_spec_hints_in_kernel(executor, project_id, spec_hints: Dict[str,
         val = spec_hints.get(key)
         if val is not None:
             binds[key] = val
+    # The canonical task (e.g. classification.binary): gads_follow_manifest checks the
+    # target's class count against it.
+    if task_type:
+        binds["task_type"] = task_type
     if not binds:
         return
     code = "\n".join(f"{k} = {v!r}" for k, v in binds.items())
@@ -1717,7 +1770,9 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
 
         intent = None
         knowledge_report = None
-        intent = None
+        # True when `intent` was built from a spec pin: its task_type is then only the pinned
+        # recipe's FIRST label, not a judgment about this data (_run_task_type).
+        _intent_from_pin = False
         # recipe_tier: "deterministic" (compile the DAG, Planner LLM skipped) |
         # "advisory" (recipe matched but below confidence threshold — Planner LLM runs,
         # sees the recipe as reference context) | "none" (no recipe at all).
@@ -1748,6 +1803,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                 from gads.core import taxonomy as _tx_pin
                 _pin_task = _first(aw.get("task_type"), "unknown")
                 _pin_mod = _first(aw.get("data_modality"), "tabular")
+                _intent_from_pin = len(aw.get("task_type") or []) > 1 if isinstance(
+                    aw.get("task_type"), list) else False
                 intent = RouterOutput(
                     task_type=_tx_pin.canonical_task(_pin_task) or "unknown",
                     data_modality=_tx_pin.canonical_modality(_pin_mod) or "tabular",
@@ -2707,7 +2764,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             _reset_kernel = (workflow_attempt == 1) or (not plan_is_deterministic)
             await _cleanup_stale_sessions(executor.sandbox, project_id, reset_current=_reset_kernel)
             # After the reset, so the bindings survive a replan that wiped the kernel.
-            await _bind_spec_hints_in_kernel(executor, project_id, spec_hints)
+            await _bind_spec_hints_in_kernel(executor, project_id, spec_hints,
+                                             _run_task_type(spec_hints, intent, _intent_from_pin))
             if stage_no > 1 and workflow_attempt == 1:
                 await _drop_stale_run_files(executor, project_id, workspace_dir)
             for task_id in task_ids:

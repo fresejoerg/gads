@@ -68,6 +68,26 @@ def gads_audit_model(estimator, X_train=None, y_train=None, X_test=None, y_test=
                 X_train, X_test, y_train, y_test = train_test_split(
                     X, y, test_size=test_size, random_state=random_state)
 
+        # Unlabelled rows cannot be scored: with NaN targets skore's metrics are all NaN and
+        # its checks then judge NaN against the dummy baseline (run 6bf85edf reported
+        # "underfitting" that way). Drop them, X and y together, and say so.
+        import pandas as pd
+
+        def _labelled(Xp, yp, part):
+            ya = np.asarray(getattr(yp, "values", yp)).ravel()
+            keep = ~pd.isna(pd.Series(ya)).values
+            if keep.all():
+                return Xp, yp
+            print(f"[gads_audit_model] {part}: ignoring {int((~keep).sum())} rows with a "
+                  f"missing target")
+            Xk = Xp.loc[keep] if hasattr(Xp, "loc") else np.asarray(Xp)[keep]
+            yk = yp.loc[keep] if hasattr(yp, "loc") else ya[keep]
+            return Xk, yk
+
+        X_train, y_train = _labelled(X_train, y_train, "train")
+        X_test, y_test = _labelled(X_test, y_test, "test")
+        result["n_train"], result["n_test"] = int(len(y_train)), int(len(y_test))
+
         report = EstimatorReport(estimator, X_train=X_train, y_train=y_train,
                                  X_test=X_test, y_test=y_test)
         try:

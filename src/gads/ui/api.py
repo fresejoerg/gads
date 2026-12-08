@@ -73,6 +73,22 @@ def api_post(path, json_data=None):
         print(f"  [API] POST {path} failed: {e}")
         return None
 
+def api_post_detail(path, json_data=None, timeout=10.0):
+    """POST that keeps the backend's reason: returns (json, None) or (None, error detail).
+    api_post returns None on any error, so a 503 "Home model offline" read as "backend error"."""
+    try:
+        with client(timeout) as c:
+            resp = c.post(f"{BACKEND_URL}{path}", json=json_data)
+            if resp.status_code >= 400:
+                try:
+                    return None, resp.json().get("detail", resp.text)
+                except Exception:
+                    return None, resp.text or f"HTTP {resp.status_code}"
+            return resp.json(), None
+    except Exception as e:
+        print(f"  [API] POST {path} failed: {e}")
+        return None, f"backend unreachable ({type(e).__name__})"
+
 def api_get_long(path, timeout=60.0):
     """GET for endpoints that run sandbox code (kernel probes) — the 10s default is too tight."""
     try:

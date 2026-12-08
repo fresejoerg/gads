@@ -12,7 +12,7 @@ from datetime import datetime
 import streamlit as st
 from streamlit_ace import st_ace
 
-from gads.ui.api import (PUBLIC_BACKEND_URL, api_get, api_post, project_details, project_stages,
+from gads.ui.api import (PUBLIC_BACKEND_URL, api_get, api_post, api_post_detail, project_details, project_stages,
                          workspace_entries, workspace_files)
 from gads.ui.theme import STATUS_ICON, chip, elapsed
 
@@ -120,13 +120,13 @@ def _rerun_dialog(pid: str, x: dict) -> None:
              + f", then runs stage {n} again. Both stages link to each other; this project is not changed.")
     text = st.text_area("Instruction", value=x.get("instruction") or "", height=120)
     if st.button("Start re-run", type="primary", icon=":material/replay:"):
-        res = api_post(f"/projects/{pid}/stages/{n}/rerun", {"objective": text.strip()})
+        res, err = api_post_detail(f"/projects/{pid}/stages/{n}/rerun", {"objective": text.strip()})
         if res and res.get("project_id"):
             st.session_state.current_project_id = res["project_id"]
             st.toast(f"Re-run of stage {n} started in a new project.")
             st.rerun()
         else:
-            st.error((res or {}).get("detail") if isinstance(res, dict) else "Re-run failed to start.")
+            st.error(f"Re-run failed to start: {err or 'no project returned'}")
 
 
 # ----------------------------------------------------------------------------- composer
@@ -139,12 +139,12 @@ def _launch(objective: str) -> None:
         "fast_mode": s.fast_mode,
         "disable_recipes": s.disable_recipes,
     }
-    res = api_post("/projects", payload)
+    res, err = api_post_detail("/projects", payload)
     if res:
         s.current_project_id = res["project"]["id"]
         st.rerun()
     else:
-        st.error("Launch failed — check the backend log (missing model keys, invalid config).")
+        st.error(f"Launch failed: {err}")
 
 
 @st.dialog("Pre-flight check: empty workspace")
@@ -357,14 +357,13 @@ def render_composer(details) -> None:
                     if not (fu_text or "").strip():
                         st.warning("Enter an instruction first.")
                     else:
-                        res = api_post(f"/projects/{pid}/followup",
-                                       {"objective": fu_text.strip(), "rehydrate": fu_rehydrate})
+                        res, err = api_post_detail(f"/projects/{pid}/followup",
+                                                   {"objective": fu_text.strip(), "rehydrate": fu_rehydrate})
                         if res and res.get("task_id"):
                             st.toast("Follow-up started.")
                             st.rerun()
                         else:
-                            detail = res.get("detail") if isinstance(res, dict) else None
-                            st.error(f"Follow-up failed to start: {detail or 'backend error'}")
+                            st.error(f"Follow-up failed to start: {err or (res or {}).get('detail') or 'no task returned'}")
         else:
             objective = st.text_area("Research Objective",
                                      placeholder="Describe your data science goal…",

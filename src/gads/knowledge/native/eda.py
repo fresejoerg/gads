@@ -354,7 +354,7 @@ def gads_recommend_transformations(df, profile=None, quality=None, target_col=No
                 reasons.append(f"{n_unique} categories -> {encode} encoding")
 
         if target_col is not None and name == str(target_col):
-            impute = impute if missing_rate > 0 else None
+            impute = None   # never impute a label; modelling drops unlabelled rows
             scale = None
             encode = None
             reasons = ["declared target column — left untransformed"]
@@ -507,16 +507,32 @@ def gads_write_transformation_manifest(decisions, df=None, target_column=None, s
             "method": method,
             "ratios": ratios,
             "stratify_by": _pick(split, "stratify_by", "stratify_on"),
-            "group_by": _pick(split, "group_by", "group_on"),
+            "group_by": _pick(split, "group_by", "group_on", "group_column", "group_col"),
             "time_column": _pick(split, "time_column", "time_col"),
             "random_state": int(split.get("random_state", 42)),
             "rationale": str(split.get("rationale") or ""),
         }
+        # A generic "column" (the EDA recipe asks for "the relevant column") is the key of
+        # whichever method was chosen; dropping it left a grouped split with no group column.
+        generic = _pick(split, "column", "key", "by")
+        if generic is not None:
+            slot = {"grouped": "group_by", "time_ordered": "time_column",
+                    "stratified": "stratify_by"}.get(method)
+            if slot and not norm_split[slot]:
+                norm_split[slot] = generic
         if method == "stratified" and not norm_split["stratify_by"]:
             norm_split["stratify_by"] = target_column
         valid = ("time_ordered", "grouped", "stratified", "random")
         if method not in valid:
             raise ValueError(f"split method {method!r} is not one of {list(valid)}")
+        # A split that names no key cannot be followed: refuse it HERE, in the stage that
+        # decided it, not in a later stage that has to guess the column.
+        if method == "grouped" and not norm_split["group_by"]:
+            raise ValueError("split method 'grouped' needs the group column: set "
+                             "split['group_by'] (or 'group_on'/'group_column') to the repeated-entity column")
+        if method == "time_ordered" and not norm_split["time_column"]:
+            raise ValueError("split method 'time_ordered' needs the time column: set "
+                             "split['time_column'] (or 'time_col')")
 
     manifest = {
         "schema_version": "1.0",
@@ -532,6 +548,24 @@ def gads_write_transformation_manifest(decisions, df=None, target_column=None, s
             }
         },
     }
+    # The target's own state, measured: a later modelling stage drops unlabelled rows and
+    # must decide about unexpected labels; the EDA is where a reader should first see both.
+    if df is not None and target_column is not None and str(target_column) in getattr(df, "columns", []):
+        _t = df[str(target_column)]
+        _n_miss = int(_t.isna().sum())
+        _vc = _t.dropna().value_counts()
+        manifest["target_profile"] = {
+            "n_missing": _n_miss,
+            "missing_rate": round(_n_miss / max(len(_t), 1), 4),
+            "n_classes": int(len(_vc)) if len(_vc) <= 50 else None,
+            "class_counts": ({str(k): int(v) for k, v in _vc.items()} if len(_vc) <= 50 else None),
+        }
+        if _n_miss:
+            print(f"  [EDA] Target '{target_column}': {_n_miss:,} missing "
+                  f"({_n_miss / max(len(_t), 1):.1%}); a modelling stage will drop these rows.")
+        if len(_vc) <= 50:
+            print(f"  [EDA] Target '{target_column}' values: "
+                  f"{manifest['target_profile']['class_counts']}")
     if merge:
         import os as _os_m
         if _os_m.path.exists(write_path):
@@ -592,6 +626,9 @@ def gads_apply_transformations(df, manifest, source_file=None, apply_flags=True,
             manifest = json.load(f)
 
     files = manifest.get("files") or {}
+    # The target is never transformed (no imputation: a filled label is a made-up label),
+    # whatever its column entry recommends.
+    _target = manifest.get("target_column")
     if source_file is None:
         source_file = next(iter(files), None)
     spec = files.get(source_file) or {}
@@ -657,6 +694,11 @@ def gads_apply_transformations(df, manifest, source_file=None, apply_flags=True,
                           "test": ordered.iloc[i_va:]}
         elif method == "grouped":
             gcol = split.get("group_by")
+            if not gcol:
+                raise ValueError(
+                    "the manifest's split is 'grouped' but names no group column "
+                    "(split['group_by'] is empty): the EDA that wrote it must name one; re-run "
+                    "that EDA stage.")
             if gcol not in work.columns:
                 raise ValueError(
                     f"grouped split needs `{gcol}`, which is not in the data. Refusing to "
@@ -709,7 +751,7 @@ def gads_apply_transformations(df, manifest, source_file=None, apply_flags=True,
     if not params:
         params = {}
         for name, cs in col_specs.items():
-            if name not in fit_df.columns:
+            if name not in fit_df.columns or name == _target:
                 continue
             s = fit_df[name]
             p = {}
@@ -747,7 +789,7 @@ def gads_apply_transformations(df, manifest, source_file=None, apply_flags=True,
     def _apply(frame):
         out = frame.copy()
         for name, cs in col_specs.items():
-            if name not in out.columns:
+            if name not in out.columns or name == _target:
                 continue
             p = params.get(name, {})
             imp = cs.get("recommended_impute")
@@ -1052,7 +1094,7 @@ def gads_parse_dates(s, dayfirst=None, min_year=1900, max_year=2100):
 
 
 def gads_follow_manifest(manifest_path, target_column=None, task="classification",
-                         test_size=0.2, random_state=42):
+                         test_size=0.2, random_state=42, keep_classes=None):
     """Follow an earlier EDA's transformation manifest to get modelling partitions.
 
     The correctness primitive behind "follow the EDA" (approach_docs/042): a later stage
@@ -1070,6 +1112,15 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
 
     The target is `target_column`, else the spec's `target_column` bound in the kernel,
     else the manifest's.
+
+    The TARGET is made consistent here, once, for every later step (baseline, audit, curves):
+    - rows whose target is missing are dropped before the split (an unlabelled row can
+      neither train nor be scored) and counted;
+    - `keep_classes=[a, b, ...]` keeps only those target labels (rows with any other label
+      are dropped and counted);
+    - when the run's task (`task_type` bound in the kernel) is classification.binary, the
+      remaining target must have exactly 2 classes, else a ValueError lists the class counts:
+      an extra code (e.g. -1 for "indeterminate") is a decision, never merged silently.
 
     Returns dict: X_train, y_train, X_test, y_test, X_val, y_val (None without a val
     partition), X, y (train + test, for steps that want the whole modelling table),
@@ -1118,8 +1169,41 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
     if not target or target not in df.columns:
         raise ValueError(f"target column '{target}' not in {source}; pass target_column=")
 
+    n_rows0 = len(df)
+    missing = df[target].isna()
+    n_missing_target = int(missing.sum())
+    if n_missing_target:
+        df = df.loc[~missing].copy()
+        print(f"  [EDA] Dropped {n_missing_target:,} of {n_rows0:,} rows with a missing target "
+              f"'{target}' ({n_missing_target / max(n_rows0, 1):.1%}): unlabelled rows can "
+              f"neither train nor be scored.")
+    dropped_classes = {}
+    if keep_classes is not None:
+        keep = list(keep_classes)
+        keep_str = {str(k) for k in keep}
+        mask = df[target].isin(keep) | df[target].astype(str).isin(keep_str)
+        if not mask.any():
+            raise ValueError(f"keep_classes={keep} matches no value of '{target}'; its values "
+                             f"are {df[target].value_counts().to_dict()}")
+        dropped_classes = {str(k): int(v) for k, v in df.loc[~mask, target].value_counts().items()}
+        df = df.loc[mask].copy()
+        if dropped_classes:
+            print(f"  [EDA] keep_classes={keep}: dropped rows with other target labels "
+                  f"{dropped_classes}.")
+    is_clf = str(task).startswith("classif")
+    run_task = str(globals().get("task_type") or "")
+    class_counts = ({str(k): int(v) for k, v in df[target].value_counts().items()}
+                    if is_clf else {})
+    if is_clf and run_task == "classification.binary" and len(class_counts) != 2:
+        raise ValueError(
+            f"this run's task is classification.binary, but target '{target}' has "
+            f"{len(class_counts)} classes after dropping missing labels: {class_counts}. "
+            f"Decide which labels form the binary problem and call "
+            f"gads_follow_manifest(..., keep_classes=[<negative>, <positive>]); rows with "
+            f"other labels are dropped and reported. Do not merge an unexplained code into a "
+            f"class silently.")
+
     if not manifest.get("split"):
-        is_clf = str(task).startswith("classif")
         manifest["split"] = ({"method": "stratified", "stratify_by": target} if is_clf
                              else {"method": "random"})
         manifest["split"].update({"ratios": {"train": 1 - test_size, "val": 0.0, "test": test_size},
@@ -1127,6 +1211,9 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
         print(f"  [EDA] Manifest has no split: added {manifest['split']['method']} "
               f"{1 - test_size:.0%}/{test_size:.0%} split (random_state={random_state}).")
 
+    # The applier leaves the manifest's target untouched; make that THIS target (an EDA
+    # without one records null, and may still have scaling/encoding decisions for it).
+    manifest["target_column"] = target
     result = gads_apply_transformations(df, manifest, source_file=source)
     outs = result["outputs"]
 
@@ -1156,4 +1243,6 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
             "X": pd.concat([X_train, X_test]), "y": pd.concat([y_train, y_test]),
             "target_column": target, "source_file": source, "split": manifest["split"],
             "outputs": outs, "n_train_rows": int(len(X_train)),
-            "n_features": int(X_train.shape[1])}
+            "n_features": int(X_train.shape[1]),
+            "n_missing_target_dropped": n_missing_target, "dropped_classes": dropped_classes,
+            "class_counts": class_counts}

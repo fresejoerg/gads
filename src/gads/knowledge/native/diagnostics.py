@@ -69,7 +69,22 @@ def gads_plot_classification_curves(y_true, y_prob, class_labels=None,
         if prob.ndim == 1:
             prob = prob.reshape(-1, 1)
 
-        observed = sorted(pd.Series(y_true_arr).unique().tolist(), key=lambda v: str(v))
+        # Unlabelled rows are not evidence: drop them from labels AND scores together.
+        # (NaN counted as a class pushed a clean 0/1 target into the multiclass branch.)
+        if len(y_true_arr) == prob.shape[0]:
+            keep = ~pd.isna(pd.Series(y_true_arr)).values
+            if not keep.all():
+                print(f"[gads_plot_classification_curves] ignoring {int((~keep).sum())} rows "
+                      f"with a missing label")
+                y_true_arr, prob = y_true_arr[keep], prob[keep]
+
+        # Class order as the estimator has it (sklearn's classes_ = np.unique: numeric order
+        # for numbers). Sorting by str put 10 before 2 and could invert a binary curve.
+        uniq = pd.Series(y_true_arr).unique().tolist()
+        try:
+            observed = sorted(uniq)
+        except TypeError:
+            observed = sorted(uniq, key=lambda v: str(v))
         if class_labels is not None:
             labels = [str(c) for c in class_labels]
         elif cols is not None and prob.shape[1] > 1:
@@ -78,6 +93,32 @@ def gads_plot_classification_curves(y_true, y_prob, class_labels=None,
             labels = [str(c) for c in observed]
 
         n_true = len(observed)
+
+        def _norm(v):
+            try:
+                return repr(float(v))
+            except (TypeError, ValueError):
+                return str(v)
+        # Labels the scores are known to belong to (class_labels, or a DataFrame's columns):
+        # y_true must use the SAME labels, or a model trained on a recoded target would be
+        # scored against the raw one and the curve could come out inverted.
+        if (class_labels is not None or (cols is not None and prob.shape[1] > 1)):
+            unknown = sorted({_norm(v) for v in observed} - {_norm(v) for v in labels})
+            if unknown:
+                raise ValueError(
+                    f"label/probability mismatch: y_true has labels {unknown[:10]} that the "
+                    f"probability columns {labels[:10]} do not name. Pass the target the model "
+                    f"was trained on (same encoding).")
+            # positions follow the given labels; compare on the normalised form below
+            labels = [str(c) for c in labels]
+        # A probability matrix with fewer columns than the labels have classes cannot be
+        # matched to them: guessing assigned P(class 1) to class "0" and plotted an
+        # inverted curve (run 6bf85edf). That is the caller's contract, so it raises.
+        if class_labels is None and cols is None and prob.shape[1] > 1 and n_true > prob.shape[1]:
+            raise ValueError(
+                f"label/probability mismatch: y_true has {n_true} classes {observed[:10]} but "
+                f"y_prob has {prob.shape[1]} columns. Pass the SAME target the model was "
+                f"trained on (same rows, same encoding), or class_labels=model.classes_.")
         is_binary = (prob.shape[1] <= 2) and n_true <= 2
         result["n_classes"] = n_true
         result["mode"] = "binary" if is_binary else "multiclass"
@@ -101,7 +142,7 @@ def gads_plot_classification_curves(y_true, y_prob, class_labels=None,
 
         if is_binary:
             positive = labels[-1] if len(labels) > 1 else (str(observed[-1]) if observed else "1")
-            y_bin = (pd.Series(y_true_arr).astype(str) == str(positive)).astype(int).values
+            y_bin = np.array([_norm(v) == _norm(positive) for v in y_true_arr], dtype=int)
             score = prob[:, 1] if prob.shape[1] == 2 else prob[:, 0]
             a, ap = _curves_for(y_bin, score, f"class {positive}")
             result["roc_auc"], result["average_precision"] = a, ap
@@ -112,7 +153,7 @@ def gads_plot_classification_curves(y_true, y_prob, class_labels=None,
             for i, lab in enumerate(shown):
                 if i >= prob.shape[1]:
                     break
-                y_bin = (pd.Series(y_true_arr).astype(str) == str(lab)).astype(int).values
+                y_bin = np.array([_norm(v) == _norm(lab) for v in y_true_arr], dtype=int)
                 if y_bin.sum() == 0 or y_bin.sum() == len(y_bin):
                     continue          # a class absent from the split has no curve
                 a, ap = _curves_for(y_bin, prob[:, i], str(lab))
@@ -181,6 +222,8 @@ def gads_plot_classification_curves(y_true, y_prob, class_labels=None,
 
         return result
     except Exception as e:
+        if isinstance(e, ValueError) and str(e).startswith("label/probability mismatch"):
+            raise
         print(f"[gads_plot_classification_curves] skipped: {e}")
         result["error"] = str(e)
         return result
