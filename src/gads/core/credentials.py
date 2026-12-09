@@ -258,7 +258,8 @@ async def validate_key(provider: str, raw: str) -> None:
     if not model or providers.get(model) != provider:
         raise ValueError(f"No validation model available for {provider}")
     body = {"model": model, "messages": [{"role": "user", "content": "Reply with OK"}],
-            "max_tokens": 5, "api_key": raw}
+            "max_tokens": 5, "api_key": raw,
+            "no-log": True}   # a key check is never traced (approach_docs/044)
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(f"{_proxy_base()}/v1/chat/completions", json=body,
                                  headers={"Authorization": f"Bearer {_proxy_key()}"})

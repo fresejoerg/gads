@@ -9,3 +9,10 @@ CREATE DATABASE gads OWNER gads;
 CREATE ROLE litellm LOGIN PASSWORD '${LITELLM_DB_PASSWORD}';
 CREATE DATABASE litellm OWNER litellm;
 SQL
+# The trace store's database, only when tracing is configured (approach_docs/044).
+if [ -n "${MLFLOW_DB_PASSWORD:-}" ]; then
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" <<SQL
+CREATE ROLE mlflow LOGIN PASSWORD '${MLFLOW_DB_PASSWORD}';
+CREATE DATABASE mlflow OWNER mlflow;
+SQL
+fi

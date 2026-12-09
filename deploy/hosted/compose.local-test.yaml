@@ -20,6 +20,9 @@ services:
   cloudflared:
     profiles: ["cloudflare"]   # never started locally
 
+  mlflow:
+    ports: !reset []           # MyLocalStack's MLflow already holds 127.0.0.1:5000
+
   fake-access:
     image: caddy:2-alpine
     restart: unless-stopped

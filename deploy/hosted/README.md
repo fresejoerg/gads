@@ -114,6 +114,51 @@ read-only). The mirror only updates when Codeberg is up, so the direct push stay
 
 A restart abandons runs in flight (the workflow is an in-process task); deploy when idle.
 
+## 5. Tracing (approach_docs/044)
+
+Runs are traced into the VM's own MLflow (never the home one). Who is traced: the admin's runs;
+a tester's only with their opt-in ("Share traces of my runs" in Settings) **and**
+`GADS_TRACE_TESTERS=true`. Everything else, follow-ups and key checks included, is sent to the
+proxy with `no-log` and no `traceparent`, so no message content is recorded for it.
+
+Enable on a running deployment (a fresh install whose `.env` already has `MLFLOW_DB_PASSWORD` gets the
+`mlflow` database from `postgres-init/` and skips the CREATE):
+
+```bash
+cd /opt/GADS && export GADS_COMMIT=$(git rev-parse --short HEAD)
+C="docker compose -f deploy/hosted/compose.yaml"
+# 1. .env: COMPOSE_PROFILES=tracing, MLFLOW_DB_PASSWORD=<random>; let postgres pick it up
+$C up -d postgres
+$C exec postgres sh -c 'until pg_isready -q -U postgres; do sleep 1; done; psql -U postgres -v ON_ERROR_STOP=1 \
+  -c "CREATE ROLE mlflow LOGIN PASSWORD '\''$MLFLOW_DB_PASSWORD'\''" -c "CREATE DATABASE mlflow OWNER mlflow"'
+# 2. MLflow and its experiment; put the printed id in .env as GADS_MLFLOW_EXPERIMENT_ID
+$C up -d --build mlflow
+curl -s -X POST localhost:5000/api/2.0/mlflow/experiments/create -H 'Content-Type: application/json' \
+  -d '{"name": "gads-hosted"}'
+# 3. message capture on the backend's proxy key (metadata is replaced whole: keep the pass-through)
+$C exec litellm python3 -c "
+import os, json, urllib.request as u
+H = {'Authorization': 'Bearer ' + os.environ['LITELLM_MASTER_KEY'], 'Content-Type': 'application/json'}
+keys = json.load(u.urlopen(u.Request('http://localhost:4000/key/list?key_alias=gads-backend&return_full_object=true', headers=H)))['keys']
+k = keys[0]['token']
+meta = {'allowed_passthrough_routes': ['/lmstudio/api/v0/models'],
+        'logging': [{'callback_name': 'otel', 'callback_type': 'success_and_failure', 'callback_vars': {}}]}
+u.urlopen(u.Request('http://localhost:4000/key/update', method='POST', headers=H,
+                    data=json.dumps({'key': k, 'metadata': meta}).encode())); print('ok')"
+# 4. .env: GADS_HOSTED_TRACING=true, GADS_MLFLOW_PUBLIC_URL=http://localhost:5000; then
+$C up -d --build
+```
+
+Off again: `GADS_HOSTED_TRACING=false` and `compose up -d` (every call then carries `no-log`);
+to stop the proxy's timing spans as well, drop `logging` from the key's metadata.
+
+Open MLflow (admin only): `ssh -L 5000:localhost:5000 root@gads`, then http://localhost:5000.
+It listens on the VM's loopback only; the Run Trace view's "open" link works while the forward
+runs. Testers never reach MLflow: they see their own traces in the Run Trace view.
+
+Before `GADS_TRACE_TESTERS=true`: run one tester project with the opt-in, then search the
+`mlflow` database for the tester's provider key and its last 4 characters (044 §5).
+
 ## Keeping generated files current
 
 - `uv run python deploy/hosted/build_litellm_config.py --check` — the proxy config vs. the local one.

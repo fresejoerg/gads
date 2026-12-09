@@ -2,8 +2,9 @@
 #   GADS_COMMIT=$(git rev-parse --short HEAD) docker compose -f deploy/hosted/compose.yaml up -d --build
 # Secrets come from deploy/hosted/.env (root-only, never committed; see .env.example).
 #
-# No service publishes a port: the only way in is cloudflared's outbound tunnel, behind
-# Cloudflare Access. The sandbox is Modal (one per project), LM Studio stays at home and is
+# No service publishes a port to the internet: the only way in is cloudflared's outbound
+# tunnel, behind Cloudflare Access. (MLflow is bound to the VM's loopback for the admin's
+# SSH port-forward only; see README "Tracing".) The sandbox is Modal (one per project), LM Studio stays at home and is
 # reached over Tailscale, which runs on the VM host (not in compose; see README).
 
 name: gads-hosted
@@ -23,6 +24,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       GADS_DB_PASSWORD: ${GADS_DB_PASSWORD:?}
       LITELLM_DB_PASSWORD: ${LITELLM_DB_PASSWORD:?}
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:-}   # empty = no mlflow database created
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
@@ -48,8 +50,17 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
-      # No OTEL_* here: the proxy's OTel logger also emits service-timing traces for every
-      # key, i.e. cross-tenant metadata (032 §2).
+      # Tracing (approach_docs/044). Inert until a key's metadata names the `otel` callback
+      # (README "Tracing" step 3; the proxy config has no global callback). Then messages are
+      # captured only for that key (gads-backend) and only for requests without "no-log",
+      # which GADS sets for every call that is not part of an exported run. The proxy also
+      # emits content-free timing spans for every call; those carry a random trace id unless
+      # the call is part of an exported run. The experiment id must equal the backend's.
+      OTEL_EXPORTER: otlp_http
+      OTEL_ENDPOINT: http://mlflow:5000/v1/traces
+      OTEL_HEADERS: x-mlflow-experiment-id=${GADS_MLFLOW_EXPERIMENT_ID:-0}
+      OTEL_SERVICE_NAME: litellm-proxy
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: SPAN_ONLY
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
     extra_hosts:
@@ -86,6 +97,13 @@ services:
       MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:?}
       GADS_UPLOAD_MAX_MB: "100"   # Cloudflare free plan: 100 MB request body limit
       # Hosted defaults already: capture off, tracing off, docs off (HOSTED-4b).
+      # Tracing (approach_docs/044): exported only with GADS_HOSTED_TRACING=true, then the
+      # admin's runs always and a tester's only with their opt-in AND GADS_TRACE_TESTERS=true.
+      GADS_OTEL_ENDPOINT: http://mlflow:5000/v1/traces   # inert unless GADS_HOSTED_TRACING=true
+      GADS_MLFLOW_EXPERIMENT_ID: ${GADS_MLFLOW_EXPERIMENT_ID:-}
+      GADS_HOSTED_TRACING: ${GADS_HOSTED_TRACING:-false}
+      GADS_TRACE_TESTERS: ${GADS_TRACE_TESTERS:-false}
+      GADS_MLFLOW_PUBLIC_URL: ${GADS_MLFLOW_PUBLIC_URL:-}   # the admin's port-forward, e.g. http://localhost:5000
     volumes:
       - workspaces:/data/workspaces
       - research:/app/research          # hosted's own ledgers, scorecards, per-user error ledgers
@@ -114,6 +132,30 @@ services:
       backend:
         condition: service_healthy
 
+  mlflow:
+    # Trace store (approach_docs/044): spans live in its own Postgres database; the artifact
+    # volume only holds what MLflow writes outside traces. Admin-only: no tenancy, so testers
+    # see their traces through GADS's owner-only Run Trace view, never here.
+    # Started only with COMPOSE_PROFILES=tracing in .env (README "Tracing"), so a deploy
+    # without the tracing settings is unchanged.
+    profiles: ["tracing"]
+    build:
+      context: .
+      dockerfile: Dockerfile.mlflow
+    image: gads-hosted-mlflow:3.18.0
+    restart: unless-stopped
+    command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
+              "--backend-store-uri", "postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:-}@postgres:5432/mlflow",
+              "--artifacts-destination", "/mlflow/artifacts", "--serve-artifacts",
+              "--allowed-hosts", "mlflow,mlflow:5000,localhost:5000,127.0.0.1:5000"]
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    ports:
+      - "127.0.0.1:5000:5000"   # VM loopback only: ssh -L 5000:localhost:5000 root@gads
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   cloudflared:
     image: cloudflare/cloudflared:2026.11.2
     restart: unless-stopped
@@ -129,3 +171,4 @@ volumes:
   pgdata:
   workspaces:
   research:
+  mlflow_artifacts:

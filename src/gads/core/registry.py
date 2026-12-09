@@ -201,7 +201,8 @@ def get_random_routing() -> bool:
 # snapshot first, so two users' concurrent runs cannot change each other's routing, and a
 # `POST /config` no longer reaches a run that is already going.
 RUN_SETTING_KEYS = ("routing_mode", "pinned_model", "random_routing", "run_mode",
-                    "local_fallback", "recipe_confidence_threshold", "sandbox_backend")
+                    "local_fallback", "recipe_confidence_threshold", "sandbox_backend",
+                    "trace_export")
 # Routing modes a non-admin may choose: local_model is the admin's GPU (032 §8).
 TESTER_ROUTING_MODES = ("cloud", "cloud_pinned")
 
@@ -214,7 +215,11 @@ def global_settings() -> Dict[str, Any]:
             "random_routing": _RANDOM_ROUTING, "run_mode": _RUN_MODE,
             "local_fallback": _LOCAL_FALLBACK,
             "recipe_confidence_threshold": _RECIPE_CONFIDENCE_THRESHOLD,
-            "sandbox_backend": _SANDBOX_BACKEND}
+            "sandbox_backend": _SANDBOX_BACKEND,
+            # Hosted: a tester's opt-in to having their runs traced (prompts carry data
+            # profiles; approach_docs/044). Off unless the user turns it on; the admin's runs
+            # are traced regardless (tracing.run_exports).
+            "trace_export": False}
 
 
 def _setting(key: str):
@@ -261,6 +266,8 @@ def validate_settings(values: Dict[str, Any], role: str = "admin", require_pin: 
                 raise ValueError("sandbox_backend is admin-only")
             if val not in VALID_SANDBOX_BACKENDS and val != config.sandbox_backend():
                 raise ValueError(f"Unknown sandbox backend '{val}'. Valid: {VALID_SANDBOX_BACKENDS}")
+        elif key == "trace_export":
+            val = bool(val)
         elif key == "recipe_confidence_threshold":
             val = float(val)
             if not (0.0 <= val <= 1.0):
@@ -662,7 +669,7 @@ def resolve_served_model(timeout: float = 20.0, force: bool = False) -> Optional
         r = httpx.post(
             f"{LITELLM_URL.rstrip('/')}/chat/completions",
             headers={"Authorization": f"Bearer {LITELLM_KEY}"},
-            json={"model": "local_model", "max_tokens": 1,
+            json={"model": "local_model", "max_tokens": 1, "no-log": True,
                   "messages": [{"role": "user", "content": "hi"}]},
             timeout=timeout,
         )

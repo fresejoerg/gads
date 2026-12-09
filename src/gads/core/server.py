@@ -671,15 +671,22 @@ async def manual_cleanup():
     return {"status": "success", "removed_projects": count}
 
 @app.get("/projects/{project_id}/trace")
-def get_run_trace(project_id: uuid.UUID, fresh: bool = False, stage: Optional[int] = None):
+def get_run_trace(project_id: uuid.UUID, fresh: bool = False, stage: Optional[int] = None,
+                  caller: Caller = Depends(current_user)):
     """One run's end-to-end trace (Postgres + MLflow + scorecard + attempt capture), joined
     per step for the UI's RUN TRACE view. Read-only; a sync handler, so FastAPI runs it in
     the threadpool and the MLflow fetch never blocks the event loop."""
     from gads.core import run_trace
     try:
-        return run_trace.build_trace(project_id, fresh=fresh, stage=stage)
+        out = run_trace.build_trace(project_id, fresh=fresh, stage=stage)
     except LookupError:
         raise HTTPException(status_code=404, detail="Project not found")
+    # MLflow itself is the admin's (no tenancy, approach_docs/044): others get no link to it.
+    if not caller.is_admin:
+        _src = (out or {}).get("sources") or {}
+        if isinstance(_src.get("mlflow"), dict):   # a copy: the status may be cached
+            _src["mlflow"] = {k: v for k, v in _src["mlflow"].items() if k != "url"}
+    return out
 
 
 @app.get("/projects/{project_id}/trace/calls/{span_id}")
@@ -1399,13 +1406,23 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
     # 1. Create the run's root span (core/tracing.py). Its trace id is the project UUID for
     # stage 1 (so every run from before stages still joins) and the instruction UUID for a
     # later stage, so two stages never share one trace.
+    # Export (approach_docs/044): locally always; hosted per owner, fail-closed
+    # (tracing.run_exports). The same decision gates the proxy's message capture (llm.py).
+    try:
+        _owner = tenancy.owner_of_project(project_id)
+        _owner_role, _owner_id = getattr(_owner, "role", None), str(getattr(_owner, "id", "") or "")
+    except Exception:
+        _owner_role, _owner_id = None, ""
+    from gads.core.registry import current_run_settings as _crs
+    _export = tracing.run_exports(_owner_role, _crs())
     trace = tracing.start_trace(
         project_id if stage_no <= 1 else instruction_id,
         "Project Workflow",
         metadata={"objective": objective, "prompt_version": prompt_version,
                   "engine_id": engine_id, "project_id": str(project_id),
-                  "stage_no": stage_no,
+                  "stage_no": stage_no, "owner_id": _owner_id,
                   **({"instruction_id": str(instruction_id)} if instruction_id else {})},
+        export=_export,
     )
 
     # Stamp the engine on the PROJECT row immediately. The dial ledger also records it,
@@ -1433,6 +1450,10 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         "parent_span_id": trace.id,
         "prompt_version": prompt_version,
         "engine_id": engine_id,
+        "owner_id": _owner_id,
+        # Whether this run's traces may be exported; llm.py asks the proxy not to log
+        # message content (and sends no traceparent) when False on a hosted deployment.
+        "export": _export,
     })
 
     try:
@@ -3896,6 +3917,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
         trace_context.reset(ctx_token)
         trace.end()
         tracing.flush()
+        tracing.forget_export(int(trace.trace_id, 16))
         # STAGE RECORD (approach_docs/042): outputs, outcome, metrics; copies this stage's
         # run-level files into stages/<NN>_<slug>/. Before the scorecard, which reads it.
         if stage_info:
@@ -4834,6 +4856,7 @@ class SettingsUpdate(BaseModel):
     run_mode: Optional[str] = None
     local_fallback: Optional[str] = None
     recipe_confidence_threshold: Optional[float] = None
+    trace_export: Optional[bool] = None
 
 
 @app.get("/me")

@@ -6,7 +6,7 @@ the change-only sync below behaves exactly as it did when they lived in the main
 """
 import streamlit as st
 
-from gads.ui.api import api_get, api_post
+from gads.ui.api import api_get, api_post, api_put
 
 _MODE_OPTIONS = ["cloud", "local", "hybrid", "cloud_pinned"]
 MODE_LABELS = {
@@ -71,9 +71,37 @@ def _confirm_kill_all():
         st.rerun()
 
 
+def _render_my_tracing() -> None:
+    """A tester's opt-in to having their runs traced (approach_docs/044). The admin's runs are
+    always traced, so the admin sees nothing here."""
+    s = st.session_state
+    if "me_settings" not in s:
+        me = api_get("/me") or {}
+        mine = api_get("/me/settings") or {}
+        s.me_role = me.get("role", "admin")
+        s.me_settings = (mine.get("overrides") or {})
+    if s.get("me_role") == "admin":
+        return
+    st.markdown("#### My runs")
+    cur = bool(s.me_settings.get("trace_export"))
+    val = st.toggle("Share traces of my runs with the operator", value=cur, key="me_trace_export",
+                    help="Traces hold the prompts of your runs, which include profiles of your data "
+                         "(column names, statistics). They are kept for 30 days and only the operator "
+                         "can open them. Off by default.")
+    if val != cur:
+        res, err = api_put("/me/settings", {"trace_export": val})
+        if res:
+            s.me_settings = res.get("overrides") or {}
+            st.toast("Traces of your new runs will be shared." if val else "Your new runs are not traced.")
+        else:
+            st.warning(f"Could not save: {err}")
+    st.divider()
+
+
 def render_settings_popover() -> None:
     s = st.session_state
     with st.popover("Settings", icon=":material/tune:", help="System configuration for new launches"):
+        _render_my_tracing()
         st.markdown("#### System configuration")
         st.caption("Applies to new launches. A running workflow keeps the settings it started with.")
 

@@ -99,7 +99,7 @@ def setup():
     rnd = lambda: secrets.token_urlsafe(24)  # noqa: E731
     env = {
         "GADS_COMMIT": "local-test",
-        "POSTGRES_PASSWORD": rnd(), "GADS_DB_PASSWORD": rnd(), "LITELLM_DB_PASSWORD": rnd(),
+        "POSTGRES_PASSWORD": rnd(), "GADS_DB_PASSWORD": rnd(), "LITELLM_DB_PASSWORD": rnd(), "MLFLOW_DB_PASSWORD": rnd(),
         # The hosted proxy container starts (config check) but GADS uses the LOCAL proxy here.
         "LITELLM_MASTER_KEY": "sk-" + rnd(), "LITELLM_SALT_KEY": "sk-" + rnd(),
         "GADS_PROXY_KEY": local["LITELLM_MASTER_KEY"],   # the backend's local virtual key
@@ -110,6 +110,8 @@ def setup():
         "MODAL_TOKEN_ID": mid, "MODAL_TOKEN_SECRET": msecret,
         "GADS_MODAL_IMAGE_ID": local["GADS_MODAL_IMAGE_ID"],
         "GADS_MODAL_APP": "gads-sandbox-hosted-test",
+        # Tracing on (approach_docs/044): own MLflow in the test stack, the admin's runs exported.
+        "COMPOSE_PROFILES": "tracing", "GADS_HOSTED_TRACING": "true",
         "GADS_TEST_JWT": None,  # filled below
     }
     env_path = _write("local-test.env", "")  # create with 600 before the token needs the key

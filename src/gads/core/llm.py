@@ -225,6 +225,10 @@ def _prepare_llm_kwargs(model: str, messages: list, kwargs: dict):
     # Inject observability metadata from global context
     ctx = trace_context.get()
     meta = None
+    # Hosted: fail closed. Only a call inside a run whose trace is exported may be logged
+    # with content (approach_docs/044); locally nothing changes.
+    from gads.core import tracing as _tracing
+    _no_log = (not _tracing.exports_everything()) and not (ctx and ctx.get("export"))
     if ctx:
         # Hash of the rendered messages: makes "cloud success vs local failure on
         # the same prompt" an exact join instead of fuzzy matching (plan 010).
@@ -249,6 +253,8 @@ def _prepare_llm_kwargs(model: str, messages: list, kwargs: dict):
             "engine_id": ctx.get("engine_id"),
             "completion_path": "first_shot",
             "messages_hash": messages_hash,
+            # Retention and deletion of hosted traces target one owner (approach_docs/044).
+            "owner_id": ctx.get("owner_id") or None,
         }
         meta = {k: v for k, v in meta.items() if v is not None}
 
@@ -261,10 +267,17 @@ def _prepare_llm_kwargs(model: str, messages: list, kwargs: dict):
             kwargs["extra_headers"] = {}
 
         _traceparent = traceparent(ctx.get("trace_id"), ctx.get("parent_span_id"))
-        if _traceparent:
+        if _traceparent and not _no_log:
             kwargs["extra_headers"]["traceparent"] = _traceparent
 
         print(f"  [LLM] Injecting Trace Metadata (Headers + Body): {ctx.get('project_id')}", flush=True)
+
+    if _no_log:
+        # Hosted, not an exported run: the proxy must not record this call's messages
+        # (`no-log`, verified on LiteLLM 1.105 in the 044 spikes). Its content-free timing
+        # spans still exist; without a traceparent they carry a random trace id, so they
+        # cannot be tied to this run (the retention job removes such orphans).
+        kwargs.setdefault("extra_body", {})["no-log"] = True
 
     # Set a robust default timeout if none specified
     if "timeout" not in kwargs:

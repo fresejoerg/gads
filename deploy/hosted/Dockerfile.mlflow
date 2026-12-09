@@ -1,0 +1,5 @@
+# MLflow for hosted tracing (approach_docs/044). The official image has no Postgres driver;
+# the backend-store URI must name it (postgresql+psycopg2://: plain postgresql:// resolves to
+# psycopg 3, which is not installed either). v3.18.0, built 2026-11-04, pinned by digest.
+FROM ghcr.io/mlflow/mlflow@sha256:257204c77980b0f3450a26eb6089e487603fcdd4509529eadaf88f90669f5c13
+RUN pip install --no-cache-dir psycopg2-binary==2.9.10

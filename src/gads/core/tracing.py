@@ -29,7 +29,7 @@ from gads.core import config
 from opentelemetry import trace as otel_trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
 
@@ -63,6 +63,72 @@ class _ProjectTraceIdGenerator(RandomIdGenerator):
         return forced if forced is not None else super().generate_trace_id()
 
 
+# ——— which traces leave the process (approach_docs/044) ————————————————————————————————
+# Locally every trace is exported, as before. Hosted, the provider is process-wide and runs
+# several owners' workflows at once, so export is decided PER TRACE ID and fails closed:
+# only traces registered with allow_export() (a run whose owner may be traced) are exported;
+# everything else (a tester without opt-in, follow-ups, anything outside a workflow) is not.
+# Keyed by trace id, not by root span: remote-parent spans (span_under / record_span) and
+# late children carry the run's trace id too.
+_EXPORTED_TRACES: set = set()
+
+
+def exports_everything() -> bool:
+    return config.deployment() != "hosted"
+
+
+def allow_export(trace_id: int) -> None:
+    _EXPORTED_TRACES.add(int(trace_id))
+
+
+def forget_export(trace_id: int) -> None:
+    """After the run's final flush: later spans of that trace id are not exported."""
+    _EXPORTED_TRACES.discard(int(trace_id))
+
+
+def is_exported(trace_id: int) -> bool:
+    return exports_everything() or int(trace_id) in _EXPORTED_TRACES
+
+
+def run_exports(owner_role: Optional[str], settings: Optional[Dict[str, Any]]) -> bool:
+    """Whether a run of a project owned by a user of `owner_role`, under the frozen
+    `settings` snapshot, is traced. Locally: always. Hosted: nobody unless tracing is on
+    (GADS_HOSTED_TRACING=true + endpoint); then the admin's runs always; a
+    tester's only with their `trace_export` opt-in AND GADS_TRACE_TESTERS=true (off until the
+    BYOK-key check passed on the deployment). Unknown owner = not traced."""
+    if exports_everything():
+        return True
+    # Hosted with tracing off: nobody is exported, so llm.py sends "no-log" for every call
+    # and a proxy key with the otel callback still records no content. Read live, not ENABLED.
+    if not config.otel_endpoint():
+        return False
+    if owner_role == "admin":
+        return True
+    return bool(owner_role) and bool((settings or {}).get("trace_export")) \
+        and config.tester_tracing_enabled()
+
+
+class _ExportFilter(SpanProcessor):
+    """Passes a finished span on to `inner` only if its trace is exported (is_exported)."""
+
+    def __init__(self, inner: SpanProcessor):
+        self._inner = inner
+
+    def on_start(self, span, parent_context=None):
+        self._inner.on_start(span, parent_context=parent_context)
+
+    def on_end(self, span):
+        ctx = span.get_span_context()
+        if ctx is not None and is_exported(ctx.trace_id):
+            self._inner.on_end(span)
+
+    def shutdown(self):
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000):
+        return self._inner.force_flush(timeout_millis)
+
+
 def _build_provider() -> TracerProvider:
     provider = TracerProvider(
         resource=Resource.create({"service.name": "gads-backend"}),
@@ -72,7 +138,8 @@ def _build_provider() -> TracerProvider:
     # yields all-zero span/trace ids, which would break Span.id and the traceparent header.
     if ENABLED:
         headers = {"x-mlflow-experiment-id": MLFLOW_EXPERIMENT_ID} if MLFLOW_EXPERIMENT_ID else {}
-        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=OTEL_ENDPOINT, headers=headers)))
+        provider.add_span_processor(_ExportFilter(BatchSpanProcessor(
+            OTLPSpanExporter(endpoint=OTEL_ENDPOINT, headers=headers))))
     return provider
 
 
@@ -135,7 +202,13 @@ class Trace(Span):
         super().update(output=output, metadata=metadata)
 
 
-def start_trace(project_id: uuid.UUID, name: str, metadata: Optional[Dict[str, Any]] = None) -> Trace:
+def start_trace(project_id: uuid.UUID, name: str, metadata: Optional[Dict[str, Any]] = None,
+                export: bool = False) -> Trace:
+    """Open a run's root span; its trace id is `project_id`. `export=True` registers the
+    trace for export (hosted; locally every trace is exported anyway). Hosted callers decide
+    with run_exports(); the default is not exported."""
+    if export:
+        allow_export(project_id.int)
     token = _forced_trace_id.set(project_id.int)
     try:
         root = _tracer.start_span(name, context=otel_trace.set_span_in_context(otel_trace.INVALID_SPAN))

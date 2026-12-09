@@ -157,7 +157,10 @@ def _fetch_mlflow(project_id: str) -> Tuple[Dict[str, Any], Optional[Dict[str, A
                 "detail": "No MLflow configured (GADS_OTEL_ENDPOINT / GADS_MLFLOW_URL unset)."}, None
     trace_id = "tr-" + uuid.UUID(project_id).hex
     exp = os.getenv("GADS_MLFLOW_EXPERIMENT_ID", "")
-    link = f"{base}/#/experiments/{exp}/traces?selectedTraceId={trace_id}" if exp else base
+    # The link is for a browser: the public URL, never the internal one (hosted:
+    # http://mlflow:5000 would be broken). None = no link. The route drops it for non-admins.
+    pub = config.mlflow_public_url()
+    link = (f"{pub}/#/experiments/{exp}/traces?selectedTraceId={trace_id}" if exp else pub) if pub else None
     import httpx
     try:
         with httpx.Client(timeout=30.0) as c:

@@ -110,6 +110,23 @@ def otel_endpoint() -> str:
     return ep
 
 
+def tester_tracing_enabled() -> bool:
+    """Hosted: whether a tester's `trace_export` opt-in is honoured at all
+    (GADS_TRACE_TESTERS=true). Off until the BYOK-key check has passed on the deployment
+    (approach_docs/044 §5); the admin's runs do not depend on it."""
+    return (os.getenv("GADS_TRACE_TESTERS") or "").strip().lower() == "true"
+
+
+def mlflow_public_url() -> str:
+    """MLflow base URL for links the ADMIN's browser opens (the "open in MLflow" link).
+    `GADS_MLFLOW_PUBLIC_URL`; locally it falls back to mlflow_url() (localhost works in the
+    browser). Hosted without it: no link (the internal http://mlflow:5000 would be broken)."""
+    explicit = (os.getenv("GADS_MLFLOW_PUBLIC_URL") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    return "" if deployment() == "hosted" else mlflow_url()
+
+
 def mlflow_url() -> str:
     """MLflow server base URL, for READING traces back (the run-trace view). `GADS_MLFLOW_URL`
     wins; otherwise derived from the OTLP endpoint (`http://host:5000/v1/traces` ->
