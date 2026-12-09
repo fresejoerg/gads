@@ -320,6 +320,9 @@ async def startup_event():
     init_db()
     asyncio.create_task(dispatcher_loop())
     asyncio.create_task(watchdog_loop())
+    # Hosted trace retention (approach_docs/044 phase C); returns at once elsewhere.
+    from gads.core.trace_retention import retention_loop
+    asyncio.create_task(retention_loop())
     # # asyncio.create_task(archive_cleanup_loop())
 
 @app.get("/recipes", response_model=List[str])
@@ -1086,11 +1089,15 @@ async def delete_project(project_id: uuid.UUID):
         for a in artifacts: session.delete(a)
             
         instructions = session.exec(select(Instruction).where(Instruction.project_id == project_id)).all()
+        instruction_ids = [i.id for i in instructions]
         for i in instructions: session.delete(i)
         
         session.delete(project)
         session.commit()
-        
+
+    # Its traces go with it (hosted; fail-open: the retention sweep removes them a day later).
+    from gads.core import trace_retention
+    await asyncio.to_thread(trace_retention.delete_project_traces, project_id, instruction_ids)
     return {"status": "success"}
 
 async def _cleanup_stale_sessions(sandbox, current_project_id: uuid.UUID, reset_current: bool = True):

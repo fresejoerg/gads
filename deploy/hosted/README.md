@@ -168,6 +168,13 @@ Open MLflow (admin only), either way:
 
 Testers never reach MLflow: they see their own traces in the Run Trace view.
 
+Retention runs inside the backend every 6 hours (log lines `[TraceRetention]`): traces that
+belong to no project (the proxy's timing traces, deleted projects) are deleted after a day, a
+tester's after `GADS_TRACE_RETENTION_DAYS` (default 30); the admin's are kept. Deleting a project
+deletes its traces at once. See what a sweep would delete:
+`docker compose -f deploy/hosted/compose.yaml exec backend python -m gads.core.trace_retention --dry-run`
+(without `--dry-run` it deletes).
+
 The UI's top bar links to the operator's homepage when `GADS_HOME_URL` is set (`https://frese.ai`).
 
 Before `GADS_TRACE_TESTERS=true`: run one tester project with the opt-in, then search the
