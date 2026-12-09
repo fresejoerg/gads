@@ -110,6 +110,12 @@ def otel_endpoint() -> str:
     return ep
 
 
+def home_url() -> str:
+    """The operator's homepage (`GADS_HOME_URL`, e.g. https://frese.ai), linked from the UI's
+    top bar. Empty (the default, and locally) = no link."""
+    return (os.getenv("GADS_HOME_URL") or "").strip()
+
+
 def tester_tracing_enabled() -> bool:
     """Hosted: whether a tester's `trace_export` opt-in is honoured at all
     (GADS_TRACE_TESTERS=true). Off until the BYOK-key check has passed on the deployment

@@ -103,7 +103,7 @@ services:
       GADS_MLFLOW_EXPERIMENT_ID: ${GADS_MLFLOW_EXPERIMENT_ID:-}
       GADS_HOSTED_TRACING: ${GADS_HOSTED_TRACING:-false}
       GADS_TRACE_TESTERS: ${GADS_TRACE_TESTERS:-false}
-      GADS_MLFLOW_PUBLIC_URL: ${GADS_MLFLOW_PUBLIC_URL:-}   # the admin's port-forward, e.g. http://localhost:5000
+      GADS_MLFLOW_PUBLIC_URL: ${GADS_MLFLOW_PUBLIC_URL:-}   # e.g. https://mlflow.frese.ai, or http://localhost:5000 (port-forward)
     volumes:
       - workspaces:/data/workspaces
       - research:/app/research          # hosted's own ledgers, scorecards, per-user error ledgers
@@ -128,6 +128,7 @@ services:
       <<: *app-env
       GADS_BACKEND_URL: http://backend:8001                       # server-side calls
       GADS_BACKEND_PUBLIC_URL: ${GADS_BACKEND_PUBLIC_URL:?}        # links the browser opens
+      GADS_HOME_URL: ${GADS_HOME_URL:-}                            # top-bar homepage link; empty = none
     depends_on:
       backend:
         condition: service_healthy
@@ -147,7 +148,7 @@ services:
     command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
               "--backend-store-uri", "postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:-}@postgres:5432/mlflow",
               "--artifacts-destination", "/mlflow/artifacts", "--serve-artifacts",
-              "--allowed-hosts", "mlflow,mlflow:5000,localhost:5000,127.0.0.1:5000"]
+              "--allowed-hosts", "mlflow,mlflow:5000,localhost:5000,127.0.0.1:5000,${MLFLOW_PUBLIC_HOST:-mlflow.invalid}"]
     volumes:
       - mlflow_artifacts:/mlflow/artifacts
     ports:
@@ -160,7 +161,8 @@ services:
     image: cloudflare/cloudflared:2026.11.2
     restart: unless-stopped
     # A dashboard-managed tunnel: its public hostnames are set in Cloudflare
-    # (gads.frese.ai -> http://streamlit:8003, gads-api.frese.ai -> http://backend:8001).
+    # (gads.frese.ai -> http://streamlit:8003, gads-api.frese.ai -> http://backend:8001,
+    # mlflow.frese.ai -> http://mlflow:5000, behind its own Access app: README "Tracing").
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?}

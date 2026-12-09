@@ -64,6 +64,9 @@ with st.container(horizontal=True, vertical_alignment="center"):
     _view = st.radio("View", ["Workspace", "Run Trace", "Knowledge"], horizontal=True,
                      key="main_view", label_visibility="collapsed")
     st.space("stretch")
+    if config.home_url():
+        st.link_button(config.home_url().split("://", 1)[-1].rstrip("/"), config.home_url(),
+                       type="tertiary", icon=":material/home:", help="Back to the homepage")
     render_settings_popover()
 
 if _view == "Run Trace":

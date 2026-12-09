@@ -152,9 +152,23 @@ $C up -d --build
 Off again: `GADS_HOSTED_TRACING=false` and `compose up -d` (every call then carries `no-log`);
 to stop the proxy's timing spans as well, drop `logging` from the key's metadata.
 
-Open MLflow (admin only): `ssh -L 5000:localhost:5000 root@gads`, then http://localhost:5000.
-It listens on the VM's loopback only; the Run Trace view's "open" link works while the forward
-runs. Testers never reach MLflow: they see their own traces in the Run Trace view.
+Open MLflow (admin only), either way:
+
+- **`https://mlflow.frese.ai`**: in the Cloudflare dashboard, add the public hostname
+  `mlflow.frese.ai` -> `http://mlflow:5000` to the existing tunnel, and an Access application for
+  that hostname that allows only the admin's email. In `.env`: `MLFLOW_PUBLIC_HOST=mlflow.frese.ai`
+  (MLflow refuses other Host headers) and `GADS_MLFLOW_PUBLIC_URL=https://mlflow.frese.ai` (the
+  Run Trace "open" link), then `compose up -d`. MLflow has no per-user permissions: the Access
+  app is its only gate, so never add testers to it. Clients outside the VM that log to it need
+  an Access service token (`CF-Access-Client-Id` / `CF-Access-Client-Secret` headers); give each
+  other app its own experiment.
+- **Port-forward**: `ssh -L 5000:localhost:5000 root@gads`, then http://localhost:5000 (MLflow
+  also listens on the VM's loopback). With the home MLflow on :5000, forward to another port and
+  send `Host: localhost:5000` with API calls.
+
+Testers never reach MLflow: they see their own traces in the Run Trace view.
+
+The UI's top bar links to the operator's homepage when `GADS_HOME_URL` is set (`https://frese.ai`).
 
 Before `GADS_TRACE_TESTERS=true`: run one tester project with the opt-in, then search the
 `mlflow` database for the tester's provider key and its last 4 characters (044 §5).
