@@ -59,7 +59,7 @@ from gads.core.distiller import distill_dashboard_to_markdown
 from gads.core.history_renderer import HistoryRenderer
 from gads.core.prompts import prompt_registry
 from gads.core import tracing
-from sqlmodel import select, Session
+from sqlmodel import select, Session, func
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -3747,23 +3747,29 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 print(f"  [Critique] ledger write skipped: {_cl_exc}", flush=True)
             break
 
-        # Clean up pending tasks left over when MAX_WORKFLOW_ATTEMPTS is exhausted.
-        # Without this, those tasks stay "pending" forever and block monitoring loops.
+        # Close out tasks that are still pending once the attempt loop is over: nothing will
+        # ever run them. Without this they stay "pending" forever, block monitoring loops and,
+        # worse, the launch route's duplicate guard, which then silently refuses the next
+        # stage (project 72414bc8: a replan that SUCCEEDED left attempts 1-2's downstream
+        # tasks pending, and "Add stage" returned 200 without starting anything). So this runs
+        # on success too, not only when MAX_WORKFLOW_ATTEMPTS is exhausted.
         # Scoped to the PROJECT, not this attempt's task_ids: every replan leaves its own
         # never-run downstream tasks pending, and filtering on the last attempt's ids missed
         # attempts 1..N-1 (runs 4653ffae/50bd2bf3/22b8557a all kept 2-attempt-old pendings).
-        if not workflow_succeeded or final_exec_failed:
-            with Session(engine) as session:
-                leftover = session.exec(
-                    select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "pending")
-                ).all()
-                for _t in leftover:
-                    _t.status = "failed"
-                    _t.error = "Workflow exhausted max planning attempts; task never ran."
-                    session.add(_t)
-                if leftover:
-                    print(f"  [Workflow] Marked {len(leftover)} permanently-pending task(s) as failed after max attempts.", flush=True)
-                session.commit()
+        _exhausted = not workflow_succeeded or final_exec_failed
+        with Session(engine) as session:
+            leftover = session.exec(
+                select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "pending")
+            ).all()
+            for _t in leftover:
+                _t.status = "failed"
+                _t.error = ("Workflow exhausted max planning attempts; task never ran." if _exhausted
+                            else "Superseded by a later planning attempt; task never ran.")
+                session.add(_t)
+            if leftover:
+                print(f"  [Workflow] Closed {len(leftover)} never-run pending task(s) "
+                      f"({'max attempts exhausted' if _exhausted else 'superseded by a replan'}).", flush=True)
+            session.commit()
 
         # 7. FINAL REPORTING
         with Session(engine) as session:
@@ -3932,9 +3938,19 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 with Session(engine) as _ss:
                     _p = _ss.get(Project, project_id)
                     _narr = (_p.narrative or "") if _p else ""
-                    _nfail = len(_ss.exec(select(Task).where(
+                    # The FINAL attempt decides, as in the scorecard: a step that failed in
+                    # an attempt a replan then recovered is history. Counting every attempt
+                    # recorded a recovered stage as "failed", and available_kinds then hid
+                    # its outputs (the EDA manifest) from every later stage (72414bc8).
+                    _last_plan = _ss.exec(select(func.max(Task.created_at)).where(
+                        Task.project_id == project_id, _wf_scope,
+                        Task.assigned_to == "Planner")).one()
+                    _fq = select(Task).where(
                         Task.project_id == project_id, _wf_scope, Task.status == "failed",
-                        Task.assigned_to != "CompletenessVerifier")).all())
+                        Task.assigned_to != "CompletenessVerifier")
+                    if _last_plan is not None:
+                        _fq = _fq.where(Task.created_at >= _last_plan)
+                    _nfail = len(_ss.exec(_fq).all())
                 _status = ("cancelled" if "[CANCELLED]" in _narr else
                            "halted" if "[HALTED]" in _narr else
                            "failed" if _nfail else "completed")
