@@ -148,7 +148,10 @@ services:
     command: ["mlflow", "server", "--host", "0.0.0.0", "--port", "5000",
               "--backend-store-uri", "postgresql+psycopg2://mlflow:${MLFLOW_DB_PASSWORD:-}@postgres:5432/mlflow",
               "--artifacts-destination", "/mlflow/artifacts", "--serve-artifacts",
-              "--allowed-hosts", "mlflow,mlflow:5000,localhost:5000,127.0.0.1:5000,${MLFLOW_PUBLIC_HOST:-mlflow.invalid}"]
+              "--allowed-hosts", "mlflow,mlflow:5000,localhost:5000,127.0.0.1:5000,${MLFLOW_PUBLIC_HOST:-mlflow.invalid}",
+              # the UI's own XHRs carry Origin: https://<public host>; MLflow refuses any
+              # origin not listed (403 "no permission"). Keep the SSH-forward origins.
+              "--cors-allowed-origins", "https://${MLFLOW_PUBLIC_HOST:-mlflow.invalid},http://localhost:5000,http://localhost:5001,http://127.0.0.1:5000,http://127.0.0.1:5001"]
     volumes:
       - mlflow_artifacts:/mlflow/artifacts
     ports:
