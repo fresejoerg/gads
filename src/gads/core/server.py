@@ -3832,7 +3832,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 session.add(_t)
             if leftover:
                 print(f"  [Workflow] Closed {len(leftover)} never-run pending task(s) "
-                      f"({'max attempts exhausted' if _exhausted else 'superseded by a replan'}).", flush=True)
+                      f"({'blocked by an infeasible step' if run_infeasible else 'max attempts exhausted' if _exhausted else 'superseded by a replan'}).", flush=True)
             session.commit()
 
         # 7. FINAL REPORTING
