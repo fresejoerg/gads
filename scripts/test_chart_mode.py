@@ -86,6 +86,7 @@ check("produces = [data], no required metrics, skill-free",
       s["produces"] == ["confusion"] and s["required_metrics"] == [] and s["attached_skills"] == [], s)
 check("generic intent: no plotting, the shape, the insight call",
       "do NOT plot" in s["intent"] and "'labels'" in s["intent"] and "gads_emit_insight('confusion'" in s["intent"]
+      and "rules about saving figures" in s["intent"]
       and "Plot it." not in s["intent"], s["intent"])
 check("input node unchanged", node["intent"] == "Plot it." and node["produces"] == [])
 s2 = figures.simplified_node(dict(node, simplified_intent="Apply best_threshold first.",
@@ -155,6 +156,31 @@ found, val = figures.parse_probe(run_program(figures.probe_code("imp"), ns)[0])
 check("pandas Series -> ranking dict", found and figures.validate("ranking", val)[1] is None, val)
 found, val = figures.parse_probe(run_program(figures.probe_code("absent"), ns)[0])
 check("unbound name -> null", found and val is None)
+vc = pd.Series(["a", "b", "a", None]).value_counts()
+ns.update(
+    keyed={"labels": [0, 1], "matrix": [[1, 2], [3, 4]], "extra": {np.int64(1): 5}},
+    dated={"d": {"n": 3, "missing": 0,
+                 "top_values": pd.Series([1, 2], index=pd.to_datetime(["2024-01-01", "2024-01-02"])).to_dict()}},
+    cats={"c": {"n": 4, "missing": 1, "top_values": vc}})
+for name in ("keyed", "dated", "cats"):
+    out, err = run_program(figures.probe_code(name), ns)
+    found, val = figures.parse_probe(out)
+    check(f"{name}: numpy / Timestamp keys serialised", err is None and found and val is not None, out[:200])
+check("Timestamp-keyed distribution validates", figures.validate("distribution", figures.parse_probe(
+    run_program(figures.probe_code("dated"), ns)[0])[1])[1] is None)
+
+
+class Unjsonable:
+    def __str__(self):
+        raise RuntimeError("no str")
+
+
+ns["weird"] = {"labels": Unjsonable()}
+out, _ = run_program(figures.probe_code("weird"), ns)
+check("unserialisable object -> error marker, not 'unbound'",
+      figures.probe_error(out) and "RuntimeError" in figures.probe_error(out)
+      and not figures.parse_probe(out)[0], out)
+check("no helper names left after an error", not any(k.startswith("_gads_fig") or k == "_jf" for k in ns))
 
 # ——— 5. executor ———————————————————————————————————————————————————————————————————
 print("5. executor figure gate")

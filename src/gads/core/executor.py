@@ -1742,9 +1742,13 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
             probe = await asyncio.wait_for(self.sandbox.execute(
                 _figs.probe_code(var), project_id=project_id, session_id=session_id), timeout=30.0)
             found, value = _figs.parse_probe(probe.stdout)
+            ser_err = _figs.probe_error(probe.stdout)
         except Exception as e:  # noqa: BLE001 - a probe failure must not fail the step
             print(f"    [Executor] Warning: figure probe failed ({e}); not checked.", flush=True)
             return None
+        if ser_err:
+            return (f"`{var}` could not be read as plain data ({ser_err}). Use plain Python "
+                    f"lists, dicts, numbers and strings: {_figs.FIGURE_KINDS[kind]['shape']}.")
         if not found or value is None:
             return (f"`{var}` is not bound (or not JSON-serialisable). Bind it as "
                     f"{_figs.FIGURE_KINDS[kind]['shape']}.")

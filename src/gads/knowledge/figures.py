@@ -234,7 +234,9 @@ def simplified_node(node: Dict[str, Any]) -> Dict[str, Any]:
     intent += (
         f"\n\nSIMPLIFIED CHART MODE: do NOT plot, draw or save any figure, and import no "
         f"plotting library. Bind `{var}` as {shape}. GADS renders it in the report. Then call "
-        f"gads_emit_insight('{var}', '<one plain-language sentence on what these numbers show>').")
+        f"gads_emit_insight('{var}', '<one plain-language sentence on what these numbers show>'). "
+        f"This step's deliverable is the variable `{var}` in the kernel, not a file: recipe rules "
+        f"about saving figures or writing files do not apply to it.")
     out = dict(node)
     out["intent"] = intent
     out["produces"] = list(fig.get("produces") or [var])
@@ -246,32 +248,56 @@ def simplified_node(node: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+FIGURE_ERROR_PREFIX = "GADS_FIGURE_ERROR:"
+
+
 def probe_code(var: str) -> str:
-    """Kernel code that prints the data object as one GADS_FIGURE_JSON line (numpy/pandas
-    converted, size-capped)."""
+    """Kernel code that prints the data object as one GADS_FIGURE_JSON line. numpy / pandas
+    values are unboxed and dict keys made strings (np.unique and value_counts give numpy or
+    Timestamp keys, which json refuses); anything else that fails prints GADS_FIGURE_ERROR
+    with the reason, so the step is told why rather than that the name is unbound."""
     return f"""
 import json as _jf
-def _gads_fig_conv(o):
+def _gads_fig_conv(o, _d=0):
+    if _d > 6:
+        return str(o)
     try:
         import numpy as _npf, pandas as _pdf
         if isinstance(o, _pdf.DataFrame):
-            return o.to_dict(orient="records")
-        if isinstance(o, _pdf.Series):
-            return o.to_dict()
-        if isinstance(o, _npf.ndarray):
-            return o.tolist()
-        if isinstance(o, _npf.generic):
-            return o.item()
-    except Exception:
+            o = o.to_dict(orient="records")
+        elif isinstance(o, _pdf.Series):
+            o = o.to_dict()
+        elif isinstance(o, _npf.ndarray):
+            o = o.tolist()
+        elif isinstance(o, _npf.generic):
+            o = o.item()
+    except ImportError:
         pass
+    if isinstance(o, dict):
+        return {{str(k): _gads_fig_conv(v, _d + 1) for k, v in o.items()}}
+    if isinstance(o, (list, tuple, set)):
+        return [_gads_fig_conv(v, _d + 1) for v in o]
+    if o is None or isinstance(o, (bool, int, float, str)):
+        return o
     return str(o)
 try:
-    _gads_fig_s = _jf.dumps({var}, default=_gads_fig_conv)
+    _gads_fig_s = _jf.dumps(_gads_fig_conv({var}))
+    print("{FIGURE_PREFIX}" + (_gads_fig_s if len(_gads_fig_s) <= 200000 else "null"))
 except NameError:
-    _gads_fig_s = "null"
-print("{FIGURE_PREFIX}" + (_gads_fig_s if len(_gads_fig_s) <= 200000 else "null"))
-del _gads_fig_s, _gads_fig_conv, _jf
+    print("{FIGURE_PREFIX}null")
+except Exception as _gads_fig_e:
+    print("{FIGURE_ERROR_PREFIX}" + type(_gads_fig_e).__name__ + ": " + str(_gads_fig_e)[:300])
+for _gads_fig_n in ("_gads_fig_s", "_gads_fig_conv", "_gads_fig_e", "_jf"):
+    globals().pop(_gads_fig_n, None)
+globals().pop("_gads_fig_n", None)
 """
+
+
+def probe_error(stdout: str) -> Optional[str]:
+    """The serialisation error the probe reported, if any."""
+    if stdout and FIGURE_ERROR_PREFIX in stdout:
+        return stdout.split(FIGURE_ERROR_PREFIX, 1)[1].strip().split("\n")[0]
+    return None
 
 
 def parse_probe(stdout: str) -> Tuple[bool, Any]:
