@@ -103,12 +103,19 @@ def node_attribution(tasks: List[Any]) -> Dict[str, Any]:
     """
     by_node: Dict[str, str] = {}
     failed_nodes: Dict[str, str] = {}
+    infeasible_nodes: Dict[str, str] = {}
     for t in tasks:
         if t.status not in ("completed", "failed"):
             continue
         rj = t.result_json or {}
         mu = str(rj.get("model_used", ""))
         node = (t.postcondition_json or {}).get("recipe_node_id") or t.description
+        # Infeasible (approach_docs/045): the data could not satisfy the request, so no
+        # attempt could have passed (the only "pass" would have been a silent wrong one).
+        # Like native_primary, no evidence about the model: out of the denominator.
+        if t.status == "failed" and isinstance(rj.get("infeasible"), dict):
+            infeasible_nodes[node] = str(rj["infeasible"].get("code"))
+            continue
         if t.status == "completed":
             if rj.get("code") or mu.startswith(("native_fallback:", "cloud_fallback:")):
                 by_node[node] = mu
@@ -117,6 +124,8 @@ def node_attribution(tasks: List[Any]) -> Dict[str, Any]:
         # cleanup marked as never-run carry no result_json at all.
         elif rj and not mu.startswith("native_primary:"):
             failed_nodes[node] = mu
+    for n in infeasible_nodes:
+        failed_nodes.pop(n, None)
     n_failed = len([n for n in failed_nodes if n not in by_node])
     n_exec = len(by_node)
     n_native_fb = sum(1 for m in by_node.values() if m.startswith("native_fallback:"))
@@ -135,6 +144,7 @@ def node_attribution(tasks: List[Any]) -> Dict[str, Any]:
         "attempted_nodes": n_attempted,
         "failed_nodes": n_failed,
         "native_primary": n_native_primary,
+        "infeasible_nodes": len([n for n in infeasible_nodes if n not in by_node]),
         "model_pass": n_model,
         "fallback_pass": n_fb,
         "native_fallback": n_native_fb,

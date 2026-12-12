@@ -1179,6 +1179,11 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
               f"'{target}' ({n_missing_target / max(n_rows0, 1):.1%}): unlabelled rows can "
               f"neither train nor be scored.")
     dropped_classes = {}
+    # The user's decision, from the spec (`target_classes`, bound in the kernel), when the
+    # step passes none: it must hold even when no model writes the call (approach_docs/045).
+    if keep_classes is None and globals().get("target_classes") is not None:
+        keep_classes = globals().get("target_classes")
+        print(f"  [EDA] keep_classes={list(keep_classes)} from the spec's target_classes.")
     if keep_classes is not None:
         keep = list(keep_classes)
         keep_str = {str(k) for k in keep}
@@ -1206,7 +1211,10 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
                     "rows with a missing label (dropped)": n_missing_target}
         if dropped_classes:
             evidence["rows dropped by keep_classes"] = dropped_classes
-        asked = f"binary classification (classification.binary) of `{target}`"
+        asked = f"binary classification (classification.binary) of `{target}`" + (
+            ", as your spec's taxonomy states" if globals().get("task_type_source") == "spec"
+            else "; GADS inferred this from the objective, it was not stated"
+            if globals().get("task_type_source") == "router" else "")
         if n_cls > 2:
             top2 = sorted(class_counts, key=lambda k: -class_counts[k])[:2]
             n_other = sum(v for k, v in class_counts.items() if k not in top2)
@@ -1217,9 +1225,10 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
                            "form them is a decision about what the labels mean, which GADS "
                            "does not make for you."),
                    "options": [
-                       f"Keep two classes and drop the rest: decide keep_classes=[{top2[0]}, "
-                       f"{top2[1]}] (the two most frequent; drops {n_other:,} rows with "
-                       f"other labels) or another pair, and relaunch with that decision.",
+                       f"Keep two classes and drop the rest: add `target_classes: [{top2[0]}, "
+                       f"{top2[1]}]` to the spec (the two most frequent; drops {n_other:,} "
+                       f"rows with other labels; or name another pair) and relaunch. The "
+                       f"step then calls gads_follow_manifest(..., keep_classes=...) with it.",
                        f"Model all {n_cls} classes: relaunch as multiclass classification.",
                        "Merge a label into one of the classes: say which in the objective "
                        "(GADS never merges labels silently)."]}

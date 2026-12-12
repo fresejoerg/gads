@@ -248,5 +248,44 @@ html2 = env.get_template("dashboard.html.j2").render(
     fmt_tokens=report_sections.format_tokens_value, key_metrics={}, followups=[], infeasible=None)
 check("no banner without a record", 'class="infeasible"' not in html2)
 
+# ——— 5. spec decision and asked source ————————————————————————————————————————————
+print("5. the spec's target_classes reaches the native; asked names its source")
+ns_d = {"gads_emit_insight": lambda *a, **k: None, "task_type": "classification.binary",
+        "target_classes": [0, 1]}
+exec(src, ns_d)
+out, err = run_program("prep = gads_follow_manifest('eda_transformations.meta.json')", ns_d)
+check("target_classes from the spec resolves it without the model", err is None
+      and "from the spec's target_classes" in out, err)
+for source, phrase in (("spec", "as your spec's taxonomy states"), ("router", "GADS inferred this")):
+    ns_s = {"gads_emit_insight": lambda *a, **k: None, "task_type": "classification.binary",
+            "task_type_source": source}
+    exec(src, ns_s)
+    out, err = run_program("prep = gads_follow_manifest('eda_transformations.meta.json')", ns_s)
+    _, r = infeasibility.extract(out)
+    check(f"asked names the source ({source})", phrase in (r or {}).get("asked", ""), (r or {}).get("asked"))
+check("option 1 names the spec line", "`target_classes: [" in rec["options"][0], rec["options"][0])
+
+# ——— 6. bookkeeping ———————————————————————————————————————————————————————————————
+print("6. pass@model and scorecard keep infeasible apart")
+from gads.core.dial import node_attribution  # noqa: E402
+P = lambda node: {"recipe_node_id": node}  # noqa: E731
+att = node_attribution([
+    T(status="completed", result_json={"code": "x", "model_used": "m"}, postcondition_json=P("a"), description="a"),
+    T(status="failed", result_json={"code": "y", "model_used": "m", "infeasible": rec},
+      postcondition_json=P("b"), description="b"),
+    T(status="failed", result_json=None, postcondition_json=P("c"), description="c"),
+])
+check("infeasible node out of the pass@model denominator",
+      att["attempted_nodes"] == 1 and att["failed_nodes"] == 0 and att["infeasible_nodes"] == 1
+      and att["pass_at_model"] == 1.0, att)
+from gads.eval import rubrics, scorecard  # noqa: E402
+rec_obj = T(main_workflow_found=True, narrative=infeasibility.narrative(rec, "s"),
+            tasks=[T(status="failed", result_json={"infeasible": rec}, created_at=None, assigned_to="x",
+                     description="b")])
+check("terminal state infeasible", rubrics.terminal_state(rec_obj) == "infeasible", rubrics.terminal_state(rec_obj))
+rec_obj.tasks = [T(status="failed", result_json={}, created_at=None, assigned_to="x", description="b")]
+check("narrative marker without a task record is not enough", rubrics.terminal_state(rec_obj) != "infeasible")
+check("verdict infeasible", scorecard.verdict([], "infeasible") == "infeasible")
+
 print("\nALL PASS" if not failures else f"\n{len(failures)} FAILED: {failures}")
 sys.exit(1 if failures else 0)

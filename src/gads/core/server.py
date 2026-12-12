@@ -1272,14 +1272,21 @@ async def _bind_spec_hints_in_kernel(executor, project_id, spec_hints: Dict[str,
     Best-effort: a failure here must not take down the run.
     """
     binds = {}
-    for key in ("target_column", "sample_rows", "feature_columns", "filters", "domain"):
+    # `target_classes`: the user's decision which target labels to keep (approach_docs/045),
+    # read by gads_follow_manifest as its keep_classes default, so it holds without a model.
+    for key in ("target_column", "sample_rows", "feature_columns", "filters", "domain",
+                "target_classes"):
         val = spec_hints.get(key)
         if val is not None:
             binds[key] = val
     # The canonical task (e.g. classification.binary): gads_follow_manifest checks the
-    # target's class count against it.
+    # target's class count against it. `task_type_source` says who set it (the spec's
+    # taxonomy, or GADS's own routing), so an infeasibility statement never tells the user
+    # they asked for something only the Router inferred.
     if task_type:
         binds["task_type"] = task_type
+        _tx = spec_hints.get("taxonomy") if isinstance(spec_hints.get("taxonomy"), dict) else {}
+        binds["task_type_source"] = "spec" if _tx.get("task") else "router"
     if not binds:
         return
     code = "\n".join(f"{k} = {v!r}" for k, v in binds.items())
@@ -1663,7 +1670,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         if fo:
                             formalized_objective = fo
                 # Pull hints from YAML frontmatter
-                for key in ("target_column", "feature_columns", "filters", "domain", "recipe_id", "save_model", "sample_rows", "taxonomy"):
+                for key in ("target_column", "feature_columns", "filters", "domain", "recipe_id", "save_model", "sample_rows", "taxonomy",
+                            "target_classes"):
                     if key in yaml_data:
                         spec_hints[key] = yaml_data[key]
                 spec_pinned_recipe = spec_hints.get("recipe_id")
@@ -3080,6 +3088,10 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                                 if res2.error is None:
                                     res, model_used = res2, f"cloud_fallback:{model_used2}"
                                     print(f"  [Workflow] ✅ Cloud fallback succeeded on '{model_used2}'.", flush=True)
+                                elif res2.infeasible:
+                                    # The cloud attempt reached the check the local one never
+                                    # did: the step is infeasible, not failed (045).
+                                    res, model_used = res2, model_used2
                                 else:
                                     print(f"  [Workflow] ⚠ Cloud fallback also failed: "
                                           f"{res2.error.get('evalue', '')[:120]}", flush=True)
@@ -3931,8 +3943,14 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 # Policy 2 (approach_docs/040): outcome is execution only; the Critique's
                 # verdict, an LLM judgment, is its own field. Policy-1 rows (no
                 # critique_policy) required approval for both outcome and workflow_succeeded.
-                "outcome": "pass" if failed_count == 0 else "fail",
-                "workflow_succeeded": failed_count == 0,
+                "outcome": ("infeasible" if run_infeasible else
+                            "pass" if failed_count == 0 else "fail"),
+                "workflow_succeeded": failed_count == 0 and not run_infeasible,
+                # approach_docs/045: present on every row from policy 1 on, so a row without
+                # it predates the escape hatch (such runs read as plain failures).
+                "infeasibility_policy": 1,
+                **({"infeasible": {k: run_infeasible.get(k) for k in ("code", "kind", "source")}}
+                   if run_infeasible else {}),
                 "critique_approved": (critique.is_approved if critique is not None else None),
                 "critique_policy": critique_ledger.CRITIQUE_POLICY,
                 "failed_tasks": failed_count,
@@ -3945,6 +3963,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 "attempted_nodes": _n_attempted,
                 "failed_nodes": _n_failed,
                 "native_primary": _n_native_primary,
+                "infeasible_nodes": _attr.get("infeasible_nodes", 0),
                 "model_pass": _n_model,
                 "fallback_pass": _n_fb,
                 "native_fallback": _n_native_fb,

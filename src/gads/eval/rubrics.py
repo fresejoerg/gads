@@ -80,8 +80,11 @@ def _norm(name: str) -> str:
 # Terminal state
 # --------------------------------------------------------------------------------------
 def terminal_state(rec: RunRecord) -> str:
-    """completed | halted | cancelled | in_progress | never_started | abandoned |
+    """completed | halted | cancelled | infeasible | in_progress | never_started | abandoned |
     record_missing.
+
+    `infeasible` (approach_docs/045): the run stopped because the data cannot satisfy the
+    request, recorded by a native on a failed task; the narrative marker alone is not enough.
 
     `completed` means the pipeline reached final reporting, NOT that the Critique approved
     the synthesis: that approval is an LLM judgment and stays out of the rubrics."""
@@ -92,6 +95,9 @@ def terminal_state(rec: RunRecord) -> str:
         return "cancelled"
     if narr.startswith("[HALTED]"):
         return "halted"
+    from gads.core.infeasibility import NARRATIVE_PREFIX, from_tasks
+    if narr.startswith(NARRATIVE_PREFIX) and from_tasks(rec.tasks):
+        return "infeasible"
     # Reporting first: a SUCCESSFUL workflow leaves earlier attempts' never-run tasks
     # "pending" forever (server.py only sweeps leftovers when the workflow failed), so
     # pending rows alone do not mean the run is still going (56dbecc4).
@@ -234,6 +240,7 @@ def run_checks(rec: RunRecord, state: str) -> List[Check]:
     out: List[Check] = []
     detail = {"completed": "reached final reporting",
               "halted": _clip(rec.narrative), "cancelled": _clip(rec.narrative),
+              "infeasible": _clip(rec.narrative),
               "in_progress": "tasks still pending/running",
               "never_started": "no tasks: the workflow was never launched",
               "record_missing": "the main workflow's task rows are gone (only follow-ups remain)",

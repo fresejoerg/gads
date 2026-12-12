@@ -35,7 +35,7 @@ from gads.eval import benchmark as bench
 from gads.eval.record import RunRecord, load_run
 from gads.eval.rubrics import FAIL, NA, PASS, Check, node_checks, run_checks, terminal_state
 
-RUBRIC_VERSION = "1.0.0"
+RUBRIC_VERSION = "1.1.0"   # 1.1.0: verdict/terminal state `infeasible` (approach_docs/045)
 EVALS_DIR = Path(os.getenv("GADS_EVALS_DIR", "research/evals"))
 DIAL_LEDGER = Path(os.getenv("GADS_DIAL_LEDGER", "research/dial_ledger.jsonl"))
 
@@ -111,6 +111,9 @@ def _rollup(checks: List[Check]) -> Dict[str, Dict[str, int]]:
 def verdict(checks: List[Check], state: str) -> str:
     if state in ("in_progress", "never_started", "record_missing"):
         return "not_evaluable"
+    # Neither pass nor fail: the data could not satisfy the request (approach_docs/045).
+    if state == "infeasible":
+        return "infeasible"
     crit = [c for c in checks if c.critical]
     if any(c.status == FAIL for c in crit):
         return "fail"
