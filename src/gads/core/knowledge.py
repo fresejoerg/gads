@@ -2,7 +2,7 @@ import os
 import yaml
 import re
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from gads.core import taxonomy as tx
 
@@ -74,6 +74,26 @@ class RecipeTask(BaseModel):
     #   collapsed (bool)— force the section into the collapsed "pipeline step" style even if
     #                     it produced evidence (auto-collapse applies to empty nodes anyway)
     report: Optional[Dict[str, Any]] = None
+    # Simplified chart mode (approach_docs/046): what this step's chart shows, so that under
+    # chart_mode=simplified the model binds the data object and GADS renders it.
+    #   kind (str)  — a knowledge/figures.py FIGURE_KINDS key
+    #   data (str)  — the kernel variable the model binds
+    #   produces / required_metrics — replace the node's own in simplified mode
+    #                 (default: produces = [data], no required metrics)
+    figure: Optional[Dict[str, Any]] = None
+    # The intent used in simplified mode when the step does more than draw (e.g. it also
+    # applies a threshold); else a generic one per kind is generated.
+    simplified_intent: Optional[str] = None
+
+    @field_validator("figure")
+    @classmethod
+    def _known_figure_kind(cls, v):
+        if v is None:
+            return v
+        from gads.knowledge.figures import FIGURE_KINDS
+        if v.get("kind") not in FIGURE_KINDS or not v.get("data"):
+            raise ValueError(f"figure needs kind in {sorted(FIGURE_KINDS)} and a data name, got {v}")
+        return v
 
 class RecipeProvides(BaseModel):
     """An output kind a recipe leaves for LATER STAGES of the project (approach_docs/042)."""

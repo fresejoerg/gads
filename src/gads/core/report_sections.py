@@ -214,6 +214,18 @@ def _split_insights(raw: List[Any]) -> tuple:
     return insights, state
 
 
+def _figure_view(fig: Any) -> Optional[Dict[str, Any]]:
+    """A simplified chart's data object as a renderable table (knowledge/figures.py)."""
+    if not isinstance(fig, dict) or not fig.get("kind"):
+        return None
+    from gads.knowledge.figures import to_table, to_text
+    table = to_table(fig["kind"], fig.get("data"))
+    if not table:
+        return None
+    return {"kind": fig["kind"], "data_var": fig.get("data_var"), "table": table,
+            "text": to_text(fig["kind"], fig.get("data"))}
+
+
 def _fallback_kind(model_used: str) -> Optional[str]:
     """How the node was satisfied, when it was not the assigned model's own code.
 
@@ -275,6 +287,7 @@ def build_sections(tasks: List[Any], skeleton: Optional[List[Dict[str, Any]]] = 
             "stdout": "",
             "error": None,
             "cards": [],
+            "figure": None,     # simplified chart: {kind, data_var, table} (approach_docs/046)
             "note": "",
             "usage": None,
             "task_id": None,
@@ -304,6 +317,7 @@ def build_sections(tasks: List[Any], skeleton: Optional[List[Dict[str, Any]]] = 
                 # (core/usage.py). None when the node made no LLM call at all — a node
                 # completed by a native fallback, for instance.
                 "usage": res.get("usage"),
+                "figure": _figure_view(res.get("figure")),
             })
 
         sections.append(section)
@@ -369,7 +383,8 @@ def finalize(sections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     it — but a compact, collapsed one, so the reasoning and result nodes carry the page.
     """
     for s in sections:
-        has_substance = bool(s["cards"] or s["metrics"] or s["insights"] or s["note"])
+        has_substance = bool(s["cards"] or s["metrics"] or s["insights"] or s["note"]
+                             or s.get("figure"))
         s["collapsed"] = s["forced_collapsed"] or not has_substance
         s["has_substance"] = has_substance
     return sections
@@ -415,11 +430,14 @@ def format_for_prompt(sections: List[Dict[str, Any]], max_chars: int = 6000) -> 
             lines.append("    metrics: " + ", ".join(f"{k}={v}" for k, v in s["metrics"].items()))
         for ins in s["insights"][:4]:   # interpretive only — floor telemetry is excluded
             lines.append(f"    insight: {str(ins.get('insight', ''))[:220]}")
+        if s.get("figure"):
+            lines.append(f"    {s['figure']['kind'].replace('_', ' ')} (`{s['figure']['data_var']}`):")
+            lines += ["      " + ln for ln in s["figure"]["text"].splitlines()]
         if s["files"]:
             lines.append("    files: " + ", ".join(str(f) for f in s["files"][:8]))
         if s["error"]:
             lines.append(f"    error: {str(s['error'])[:200]}")
-        if not (s["metrics"] or s["insights"] or s["files"] or s["error"]):
+        if not (s["metrics"] or s["insights"] or s["files"] or s["error"] or s.get("figure")):
             lines.append("    evidence: none recorded")
     text = "\n".join(lines)
     return text[:max_chars]

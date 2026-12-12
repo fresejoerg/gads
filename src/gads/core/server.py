@@ -29,6 +29,7 @@ from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
 from gads.core import critique_ledger
 from gads.core import infeasibility
+from gads.knowledge.figures import simplified_node as simplified_figure_node
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
 from gads.core.executor import ExecutionManager
 from gads.tools.sandbox import make_sandbox, bind_project, project_backend
@@ -41,6 +42,7 @@ from gads.core.registry import (
     get_pinned_model, resolve_stage_model, get_available_models, VALID_ROUTING_MODES,
     get_local_fallback, set_local_fallback, VALID_LOCAL_FALLBACKS,
     get_run_mode, set_run_mode, VALID_RUN_MODES,
+    get_chart_mode, set_chart_mode, VALID_CHART_MODES, resolve_chart_mode,
     get_recipe_confidence_threshold, set_recipe_confidence_threshold,
     effective_settings, run_settings_scope, validate_settings, RUN_SETTING_KEYS,
     set_sandbox_backend, get_sandbox_backend, VALID_SANDBOX_BACKENDS,
@@ -247,6 +249,8 @@ class ConfigUpdate(BaseModel):
     local_fallback: Optional[str] = None
     # What the run is for: research (model-first) | production (native-first)
     run_mode: Optional[str] = None
+    # Who draws a recipe step's chart: auto | full | simplified (approach_docs/046)
+    chart_mode: Optional[str] = None
     # Where NEW runs execute task code: local_docker | modal (None = unchanged)
     sandbox_backend: Optional[str] = None
     # Router confidence (0.0-1.0) at/above which a matched recipe compiles deterministically;
@@ -578,6 +582,8 @@ def _config_payload() -> Dict[str, Any]:
         "valid_local_fallbacks": list(VALID_LOCAL_FALLBACKS),
         "run_mode": get_run_mode(),
         "valid_run_modes": list(VALID_RUN_MODES),
+        "chart_mode": get_chart_mode(),
+        "valid_chart_modes": list(VALID_CHART_MODES),
         "recipe_confidence_threshold": get_recipe_confidence_threshold(),
         "sandbox_backend": get_sandbox_backend(),
         "valid_sandbox_backends": list(VALID_SANDBOX_BACKENDS),
@@ -620,6 +626,8 @@ def update_config(req: ConfigUpdate):
             set_local_fallback(req.local_fallback)
         if req.run_mode is not None:
             set_run_mode(req.run_mode)
+        if req.chart_mode is not None:
+            set_chart_mode(req.chart_mode)
         if req.sandbox_backend is not None:
             if req.sandbox_backend == "modal" and not modal_available()[0]:
                 raise ValueError(f"Modal sandbox not available: {modal_available()[1]}")
@@ -2398,6 +2406,16 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         hierarchy.get(tier, hierarchy.get("T2", {}))
                         .get("models", ["local_model"])[0]
                     ))
+                    # Simplified chart mode (approach_docs/046): a step that declares the
+                    # chart it draws binds the chart's data instead, when the model that
+                    # runs it gets simplified charts (auto: local_model).
+                    if node.get("figure") and resolve_chart_mode(model_id) == "simplified":
+                        try:
+                            node = simplified_figure_node(node)
+                            print(f"  [RecipeCompiler] '{node.get('id')}': simplified chart "
+                                  f"({node['figure']['kind']} -> `{node['figure']['data']}`).", flush=True)
+                        except ValueError as _fe:
+                            print(f"  [RecipeCompiler] '{node.get('id')}': {_fe}; drawing as usual.", flush=True)
 
                     postcondition: Dict[str, Any] = {"output_type": "value"}
                     if node.get("required_metrics"):
@@ -2416,6 +2434,9 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     postcondition["recipe_node_id"] = node.get("id")
                     if node.get("model_required"):
                         postcondition["model_required"] = True
+                    if node.get("chart_mode") == "simplified":
+                        postcondition["figure"] = {"kind": node["figure"]["kind"],
+                                                   "data": node["figure"]["data"]}
 
                     recipe_sections.append({
                         "id": node.get("id"),
@@ -2423,6 +2444,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         "intent": (node.get("intent") or "").strip(),
                         "produces": node.get("produces") or [],
                         "report": node.get("report") or {},
+                        **({"chart_mode": "simplified", "figure_kind": node["figure"]["kind"]}
+                           if node.get("chart_mode") == "simplified" else {}),
                     })
 
                     description = node.get("intent", node.get("id", "")).strip()
@@ -3276,6 +3299,9 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                                 # a node that reasoned but drew nothing left no trace in the
                                 # report at all.
                                 "metrics_captured": found_metrics,
+                                # Simplified chart mode: the validated data object, rendered
+                                # by the report (approach_docs/046).
+                                **({"figure": res.figure} if getattr(res, "figure", None) else {}),
                                 "semantic_insights": res.semantic_insights or [],
                                 "artifact_files": sorted(new_names),
                             })
@@ -4006,6 +4032,14 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 "failed_nodes": _n_failed,
                 "native_primary": _n_native_primary,
                 "infeasible_nodes": _attr.get("infeasible_nodes", 0),
+                # approach_docs/046: a simplified step is a different task than drawing the
+                # chart; compare pass@model within one chart mode.
+                "chart_mode": get_chart_mode(),
+                "nodes_simplified": sorted({
+                    (t.postcondition_json or {}).get("recipe_node_id")
+                    for t in session.exec(select(Task).where(
+                        Task.project_id == project_id, _wf_scope)).all()
+                    if (t.postcondition_json or {}).get("figure")} - {None}),
                 "model_pass": _n_model,
                 "fallback_pass": _n_fb,
                 "native_fallback": _n_native_fb,
@@ -4979,6 +5013,7 @@ def health(): return {"status": "ok"}
 
 class SettingsUpdate(BaseModel):
     """Partial run-settings overrides (registry.RUN_SETTING_KEYS). A key set to null is cleared."""
+    chart_mode: Optional[str] = None
     routing_mode: Optional[str] = None
     pinned_model: Optional[str] = None
     random_routing: Optional[bool] = None

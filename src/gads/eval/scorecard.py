@@ -228,6 +228,10 @@ def evaluate(rec: RunRecord, include_benchmark: bool = True) -> Dict[str, Any]:
             # older runs does not rewrite their cards.
             **({"sandbox_backend": (dial or {}).get("sandbox_backend")}
                if (dial or {}).get("sandbox_backend") else {}),
+            # approach_docs/046: which steps computed chart data instead of drawing it.
+            **({"chart_mode": dial["chart_mode"],
+                "nodes_simplified": dial.get("nodes_simplified") or []}
+               if (dial or {}).get("chart_mode") else {}),
         },
         "attribution": attribution,       # pass@model; same function as the dial ledger
         "usage": _usage(rec.tasks),

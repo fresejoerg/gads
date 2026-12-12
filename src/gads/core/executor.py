@@ -1482,6 +1482,16 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                         exec_result.error = {"ename": "MissingOutputsError", "evalue": _msg}
                         self._capture_attempt("missing_outputs", coder_res.content.code, current_code,
                                               _msg, task_id, task_description, recipe_id)
+                    # FIGURE GATE (simplified chart mode, approach_docs/046): the step's
+                    # deliverable is a data object in a declared shape; a wrong shape gets
+                    # the same feedback loop as any other failure.
+                    elif (contract or {}).get("figure") and (
+                            _fig_err := await self._check_figure(
+                                contract["figure"], exec_result, project_id, session_id)):
+                        print(f"    [Executor] 🚫 Figure data: {_fig_err}", flush=True)
+                        exec_result.error = {"ename": "FigureDataError", "evalue": _fig_err}
+                        self._capture_attempt("figure_data", coder_res.content.code, current_code,
+                                              _fig_err, task_id, task_description, recipe_id)
                     else:
                         # Step succeeded after ≥1 failure → record that its prior errors were
                         # recoverable (distinguishes recurring-but-fixable from hard dead ends).
@@ -1512,7 +1522,7 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     ename = exec_result.error.get("ename", "Error")
                     evalue = exec_result.error.get("evalue", "Unknown error")
                     print(f"    [Executor] ❌ Failure: {ename} - {evalue}", flush=True)
-                    if ename not in ("StateDriftError", "MissingOutputsError"):  # captured above
+                    if ename not in ("StateDriftError", "MissingOutputsError", "FigureDataError"):  # captured above
                         self._capture_attempt("exec_error", coder_res.content.code, current_code,
                                               f"{ename}: {evalue}", task_id, task_description, recipe_id)
 
@@ -1720,6 +1730,30 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                        "evalue": "No execution attempt was made for this task."},
                 execution_time_ms=0, kernel_state={})
         return exec_result, self.coder.model
+
+    async def _check_figure(self, figure: Dict[str, Any], exec_result: ExecutionResult,
+                            project_id, session_id) -> Optional[str]:
+        """Read the simplified chart's data object from the kernel and validate its shape
+        (knowledge/figures.py). On success it is stored on `exec_result.figure` and None is
+        returned; otherwise the error text the Coder gets back."""
+        from gads.knowledge import figures as _figs
+        kind, var = figure.get("kind"), figure.get("data")
+        try:
+            probe = await asyncio.wait_for(self.sandbox.execute(
+                _figs.probe_code(var), project_id=project_id, session_id=session_id), timeout=30.0)
+            found, value = _figs.parse_probe(probe.stdout)
+        except Exception as e:  # noqa: BLE001 - a probe failure must not fail the step
+            print(f"    [Executor] Warning: figure probe failed ({e}); not checked.", flush=True)
+            return None
+        if not found or value is None:
+            return (f"`{var}` is not bound (or not JSON-serialisable). Bind it as "
+                    f"{_figs.FIGURE_KINDS[kind]['shape']}.")
+        norm, err = _figs.validate(kind, value)
+        if err:
+            return (f"`{var}` has the wrong shape: {err}. Expected "
+                    f"{_figs.FIGURE_KINDS[kind]['shape']}.")
+        exec_result.figure = {"kind": kind, "data_var": var, "data": norm}
+        return None
 
     async def _run_native_fallback(self, fallback_native, fallback_call, project_id, session_id,
                                    invocation: str = "native_fallback"):

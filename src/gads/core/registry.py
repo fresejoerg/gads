@@ -103,6 +103,43 @@ def set_run_mode(mode: str):
 def get_run_mode() -> str:
     return _setting("run_mode")
 
+
+# ——— CHART MODE (approach_docs/046): who draws a recipe step's chart ————————————————————
+# full: the model writes the plotting code (as always). simplified: the model binds the
+# chart's data object (knowledge/figures.py) and GADS renders it. auto: per step, from the
+# model that executes it: local_model -> simplified, cloud -> full. Only recipe nodes that
+# declare `figure` are affected.
+VALID_CHART_MODES = ("auto", "full", "simplified")
+
+
+def _initial_chart_mode() -> str:
+    cm = os.getenv("GADS_CHART_MODE", "").strip().lower()
+    return cm if cm in VALID_CHART_MODES else "auto"
+
+
+_CHART_MODE = _initial_chart_mode()
+
+
+def set_chart_mode(mode: str):
+    global _CHART_MODE
+    mode = (mode or "").strip().lower()
+    if mode not in VALID_CHART_MODES:
+        raise ValueError(f"Unknown chart_mode '{mode}'. Valid: {VALID_CHART_MODES}")
+    _CHART_MODE = mode
+    print(f"  [Registry] Chart mode set to '{_CHART_MODE}'", flush=True)
+
+
+def get_chart_mode() -> str:
+    return _setting("chart_mode")
+
+
+def resolve_chart_mode(model_id: Optional[str]) -> str:
+    """full | simplified for a step executed by `model_id`."""
+    mode = get_chart_mode()
+    if mode != "auto":
+        return mode
+    return "simplified" if "local_model" in str(model_id or "") else "full"
+
 # ——— RECIPE CONFIDENCE THRESHOLD: deterministic-compile vs advisory-context gate ————————
 # The Router always emits a `confidence` score (0.0-1.0) alongside any matched recipe.
 # At or above this threshold the plan is compiled mechanically from the recipe's DAG
@@ -202,7 +239,7 @@ def get_random_routing() -> bool:
 # `POST /config` no longer reaches a run that is already going.
 RUN_SETTING_KEYS = ("routing_mode", "pinned_model", "random_routing", "run_mode",
                     "local_fallback", "recipe_confidence_threshold", "sandbox_backend",
-                    "trace_export")
+                    "trace_export", "chart_mode")
 # Routing modes a non-admin may choose: local_model is the admin's GPU (032 §8).
 TESTER_ROUTING_MODES = ("cloud", "cloud_pinned")
 
@@ -213,6 +250,7 @@ def global_settings() -> Dict[str, Any]:
     """The global layer as a dict (what a run with no user overrides gets)."""
     return {"routing_mode": _ROUTING_MODE, "pinned_model": _PINNED_MODEL,
             "random_routing": _RANDOM_ROUTING, "run_mode": _RUN_MODE,
+            "chart_mode": _CHART_MODE,
             "local_fallback": _LOCAL_FALLBACK,
             "recipe_confidence_threshold": _RECIPE_CONFIDENCE_THRESHOLD,
             "sandbox_backend": _SANDBOX_BACKEND,
@@ -256,6 +294,10 @@ def validate_settings(values: Dict[str, Any], role: str = "admin", require_pin: 
             val = str(val).strip().lower()
             if val not in VALID_RUN_MODES:
                 raise ValueError(f"Unknown run_mode '{val}'. Valid: {VALID_RUN_MODES}")
+        elif key == "chart_mode":
+            val = str(val).strip().lower()
+            if val not in VALID_CHART_MODES:
+                raise ValueError(f"Unknown chart_mode '{val}'. Valid: {VALID_CHART_MODES}")
         elif key == "local_fallback":
             val = str(val).strip().lower()
             if val not in VALID_LOCAL_FALLBACKS:

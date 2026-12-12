@@ -17,12 +17,16 @@ MODE_LABELS = {
 }
 _RUN_MODE_OPTS = ["research", "production"]
 RUN_MODE_LABELS = {"research": "Research (model-first)", "production": "Production (native-first)"}
+_CHART_MODE_OPTS = ["auto", "full", "simplified"]
+CHART_MODE_LABELS = {"auto": "Auto (local: numbers, cloud: charts)",
+                     "full": "Always draw charts", "simplified": "Numbers, not charts"}
 SANDBOX_LABELS = {"local_docker": "Local (Docker)", "modal": "Modal (cloud, per project)"}
 
 
 def _snapshot():
     s = st.session_state
-    return (s.routing_mode, s.get("pinned_model"), s.random_routing_mode, s.run_mode, s.get("sandbox_backend"))
+    return (s.routing_mode, s.get("pinned_model"), s.random_routing_mode, s.run_mode,
+            s.get("sandbox_backend"), s.get("chart_mode", "auto"))
 
 
 def sync_initial_config() -> None:
@@ -34,6 +38,7 @@ def sync_initial_config() -> None:
     if cfg:
         s.routing_mode = cfg.get("routing_mode", "cloud")
         s.run_mode = cfg.get("run_mode", "research")
+        s.chart_mode = cfg.get("chart_mode", "auto")
         s.pinned_model = cfg.get("pinned_model")
         s.available_models = cfg.get("available_models", [])
         s.random_routing_mode = cfg.get("random_routing", False)
@@ -44,6 +49,7 @@ def sync_initial_config() -> None:
     else:
         s.routing_mode = "cloud"
         s.run_mode = "research"
+        s.chart_mode = "auto"
         s.pinned_model = None
         s.available_models = []
         s.random_routing_mode = False
@@ -51,7 +57,7 @@ def sync_initial_config() -> None:
         s.modal_available = False
         s.modal_unavailable_reason = "backend unreachable"
     # Snapshot of the backend's current config: POST only when the user actually changes
-    # something. All five synced fields, so a first render never POSTs (it used to compare
+    # something. All synced fields, so a first render never POSTs (it used to compare
     # a 3-tuple with a 5-tuple and post once on every page load).
     s.last_synced_config = _snapshot()
 
@@ -151,6 +157,21 @@ def render_settings_popover() -> None:
             ),
         )
 
+        _cur_cm = s.get("chart_mode", "auto")
+        s.chart_mode = st.selectbox(
+            "Charts",
+            options=_CHART_MODE_OPTS,
+            index=_CHART_MODE_OPTS.index(_cur_cm) if _cur_cm in _CHART_MODE_OPTS else 0,
+            format_func=lambda m: CHART_MODE_LABELS.get(m, m),
+            help=(
+                "Recipe steps that declare the chart they draw (a confusion matrix, "
+                "distributions) can instead compute only its numbers; the report shows them "
+                "as a table. Less to get wrong for a small model.\n\n"
+                "auto: numbers for steps run by local_model, charts for cloud models. "
+                "pass@model is comparable only within one chart mode."
+            ),
+        )
+
         _sb_opts = ["local_docker", "modal"] if s.get("modal_available") else ["local_docker"]
         _cur_sb = s.get("sandbox_backend", "local_docker")
         if _cur_sb not in _sb_opts:
@@ -187,6 +208,7 @@ def render_settings_popover() -> None:
             "random_routing": s.random_routing_mode,
             "run_mode": s.run_mode,
             "sandbox_backend": s.get("sandbox_backend"),
+            "chart_mode": s.get("chart_mode", "auto"),
         })
         if resp:
             s.last_synced_config = desired

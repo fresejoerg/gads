@@ -1,6 +1,6 @@
 ---
 id: tabular_eda.descriptive.standard
-version: 1.2.0
+version: 1.3.0
 schema_version: 1
 author: gads-core
 
@@ -96,6 +96,12 @@ dag:
     produces: [univariate_figures, n_univariate_figures]
     required_metrics: [n_univariate_figures]
     attached_skills: [tabular_visualization, visualization_best_practices]
+    # Simplified chart mode (approach_docs/046): the numbers each histogram/bar chart shows.
+    figure: {kind: distribution, data: univariate_summary}
+    simplified_intent: >
+      Summarise the distribution of each column of the full dataset (no sampling needed):
+      quantiles for numeric columns, the most frequent values with their counts for
+      categorical ones. Skip columns flagged constant or identifier-like in `quality`.
     postconditions:
       - "n_univariate_figures > 0"
 

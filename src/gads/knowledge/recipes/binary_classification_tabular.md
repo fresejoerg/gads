@@ -1,6 +1,6 @@
 ---
 id: binary_classification.tabular.standard
-version: 1.5.2
+version: 1.6.0
 complexity: basic   # among recipes that satisfy the same objective, the most basic wins (choose_recipe)
 schema_version: 1
 author: gads-core
@@ -95,6 +95,14 @@ dag:
     depends_on: [train_baseline_model]
     worker_tier: T2
     attached_skills: [visualization_best_practices]
+    # Simplified chart mode (approach_docs/046): the four counts, not the picture.
+    figure: {kind: confusion_matrix, data: confusion}
+    simplified_intent: >
+      Apply `best_threshold` to the positive-class probabilities of `baseline_model` on
+      `X_test` (`y_prob = baseline_model.predict_proba(X_test)[:, 1]`) and build predictions
+      in the label dtype of `y_test` (positive label where y_prob >= best_threshold). Count
+      them against `y_test` with sklearn.metrics.confusion_matrix(y_test, y_pred, labels=labels),
+      negative class first.
     postconditions:
       - "best_threshold is not None"
 

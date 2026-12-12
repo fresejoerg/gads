@@ -306,6 +306,16 @@ def _build_markdown(project_id, narrative, takeaways, key_metrics, sections, orp
             md += ["| Metric | Value |", "| --- | --- |"]
             md += [f"| {k} | {v} |" for k, v in sec["metrics"].items()]
             md.append("")
+        fig = sec.get("figure")
+        if fig:
+            t = fig["table"]
+            md.append(f"*{fig['kind'].replace('_', ' ').capitalize()} (`{fig['data_var']}`), "
+                      f"shown as a table (simplified chart mode):*")
+            md.append("")
+            md.append("| " + " | ".join(t["headers"]) + " |")
+            md.append("| " + " | ".join("---" for _ in t["headers"]) + " |")
+            md += ["| " + " | ".join(str(c).replace("|", "\\|") for c in r) + " |" for r in t["rows"]]
+            md += [""] + [f"- {n}" for n in t["notes"]] + ([""] if t["notes"] else [])
         for ins in sec["insights"]:
             md.append(f"- **{ins.get('artifact', 'insight')}**: {ins.get('insight', '')}")
         if sec["insights"]:
