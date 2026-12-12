@@ -1587,8 +1587,10 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
             with Session(engine) as session:
                 project = session.get(Project, project_id)
                 if project:
-                    state = project.last_state_json or {}
-                    schemas = state.get("__schemas__", {})
+                    # Copies: a JSON column mutated in place and assigned back is not
+                    # seen as changed, so the profile was never saved.
+                    state = dict(project.last_state_json or {})
+                    schemas = dict(state.get("__schemas__") or {})
                     schemas.update(detected_schemas)
                     state["__schemas__"] = schemas
                     project.last_state_json = state
@@ -3219,14 +3221,16 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                                 # replacement erased those keys on the first completed
                                 # task — the retroactive spec_filename matching in
                                 # list_projects exists because of exactly this. Merge:
-                                # snapshot wins on kernel keys, metadata is preserved.
-                                _meta_keys = ("fast_mode", "disable_recipes", "spec_filename", "dial",
-                                              "engine_id", "recipe_choice")
+                                # snapshot wins on kernel keys, every non-kernel entry
+                                # is preserved. A kernel entry is a dict with "type";
+                                # an allow-list of metadata keys silently dropped the
+                                # ones it forgot (__schemas__, taxonomy, finished_at),
+                                # and without __schemas__ a stage re-run copied no data.
                                 _prev = project.last_state_json or {}
                                 _merged = dict(executor.authoritative_state or {})
-                                for _k in _meta_keys:
-                                    if _k in _prev and _k not in _merged:
-                                        _merged[_k] = _prev[_k]
+                                for _k, _v in _prev.items():
+                                    if _k not in _merged and not (isinstance(_v, dict) and "type" in _v):
+                                        _merged[_k] = _v
                                 project.last_state_json = _merged
                                 session.add(project)
                                 session.commit()
@@ -4012,7 +4016,7 @@ def list_specs():
         projects = session.exec(select(Project)).all()
         needs_flush = False
         for p in projects:
-            state = p.last_state_json or {}
+            state = dict(p.last_state_json or {})   # copy: in-place is not saved
             fname = state.get("spec_filename")
 
             # Retroactive match for projects missing spec_filename
@@ -4346,7 +4350,7 @@ async def create_project(req: ProjectCreateRequest, background_tasks: Background
                 project.narrative = None
             
             # Save fast_mode state
-            state = project.last_state_json or {}
+            state = dict(project.last_state_json or {})   # copy: in-place is not saved
             state["fast_mode"] = req.fast_mode
             state["disable_recipes"] = req.disable_recipes
             project.last_state_json = state
@@ -4650,8 +4654,8 @@ async def _background_probe_and_update(project_id: uuid.UUID, filename: str):
         with Session(engine) as session:
             project = session.get(Project, project_id)
             if project:
-                state = project.last_state_json or {}
-                schemas = state.get("__schemas__", {})
+                state = dict(project.last_state_json or {})   # copy: in-place is not saved
+                schemas = dict(state.get("__schemas__") or {})
                 schemas[filename] = schema
                 state["__schemas__"] = schemas
                 project.last_state_json = state
@@ -4698,7 +4702,7 @@ async def register_external_file(project_id: uuid.UUID, req: ExternalPathRequest
         return ProjectResponse(project=ProjectRead.from_orm(project), files=[f["name"] for f in current_files])
 
 # ——— Dataset upload + workspace listing (HOSTED-2b, approach_docs/032 §5) ———————————————
-UPLOAD_EXTENSIONS = (".csv", ".parquet", ".xlsx", ".json", ".txt")
+from gads.core.stages import DATA_EXTENSIONS as UPLOAD_EXTENSIONS
 # Files GADS itself writes into or reads from a workspace: an upload must not shadow them.
 RESERVED_WORKSPACE_NAMES = frozenset({
     "metrics.json", "user_notes.txt", "workflow_spec.md", "final_dashboard.html",

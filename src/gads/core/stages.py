@@ -35,6 +35,8 @@ RUN_FILES = ("workflow_spec.md", "final_dashboard.html", "research_report.md",
 RUN_FILE_PATTERN = re.compile(r"^applied_recipe_.*\.md$")
 # Never part of a stage's outputs or of the data: the stages themselves, upstream links.
 _SKIP_DIRS = (STAGES_DIR, "upstream", ".ipynb_checkpoints", "__pycache__")
+# The file types a dataset can arrive as (the upload allow-list, server.UPLOAD_EXTENSIONS).
+DATA_EXTENSIONS = (".csv", ".parquet", ".xlsx", ".json", ".txt")
 
 # Output kinds, from the file name. Recipes may declare more specific kinds (`provides`).
 _KNOWN = {
@@ -572,16 +574,25 @@ def available_kinds(workspace: str, stage_no: int) -> Dict[str, Dict[str, Any]]:
 
 def data_files(workspace: str, schemas: Optional[Dict[str, Any]] = None) -> List[str]:
     """The project's DATA at the workspace root: dataset links and profiled files that no
-    stage recorded as an output and that are not run files."""
+    stage recorded as an output and that are not run files.
+
+    Without a profile (`schemas` empty: before 2026-12-10 `__schemas__` was never saved,
+    the probes changed the JSON column in place), a plain file of a dataset type counts
+    as data only in a staged project, where stage records name every step output."""
+    recs = records(workspace)
     outs = set()
-    for r in records(workspace):
+    for r in recs:
         outs |= {o.get("file") for o in r.get("outputs") or []}
+    by_type = not schemas and bool(recs)
     names = []
     for name in sorted(os.listdir(workspace)) if os.path.isdir(workspace) else []:
         full = os.path.join(workspace, name)
         if name in _SKIP_DIRS or name in outs or is_run_file(name) or name.startswith("."):
             continue
-        if os.path.islink(full) or (os.path.isfile(full) and name in (schemas or {})):
+        if os.path.islink(full):
+            names.append(name)
+        elif os.path.isfile(full) and (name in (schemas or {})
+                                       or (by_type and name.lower().endswith(DATA_EXTENSIONS))):
             names.append(name)
     return names
 

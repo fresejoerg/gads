@@ -296,6 +296,9 @@ with Session(engine) as s:
     ib = ins_b.id
 check(sorted(prep["data"]) == ["adult.csv", "linked.csv"] and prep["inherited"] == [1],
       "data = profiled files + dataset links, no outputs; stage 1 inherited", prep)
+check(sorted(stages.data_files(str(ws), {})) == ["adult.csv", "linked.csv"],
+      "without a profile: dataset-type files no stage produced count as data (lost __schemas__)",
+      stages.data_files(str(ws), {}))
 check((ws_b / "linked.csv").is_symlink() and os.path.realpath(ws_b / "linked.csv") == str(ds / "real.csv")
       and (ws_b / "adult.csv").is_file() and not (ws_b / "adult.csv").is_symlink(),
       "dataset links stay links to the source, other data copied")
