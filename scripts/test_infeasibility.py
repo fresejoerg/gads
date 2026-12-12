@@ -264,6 +264,15 @@ for source, phrase in (("spec", "as your spec's taxonomy states"), ("router", "G
     _, r = infeasibility.extract(out)
     check(f"asked names the source ({source})", phrase in (r or {}).get("asked", ""), (r or {}).get("asked"))
 check("option 1 names the spec line", "`target_classes: [" in rec["options"][0], rec["options"][0])
+check("decisions: target_classes accepted",
+      infeasibility.validate_decisions({"target_classes": [0.0, 1.0]}) == {"target_classes": [0.0, 1.0]})
+for bad in ({"target_classes": [1]}, {"target_classes": "0,1"}, {"target_classes": [True, False]},
+            {"drop_rows": True}):
+    try:
+        infeasibility.validate_decisions(bad)
+        check(f"decisions: {bad} refused", False)
+    except ValueError:
+        check(f"decisions: {bad} refused", True)
 
 # ——— 6. bookkeeping ———————————————————————————————————————————————————————————————
 print("6. pass@model and scorecard keep infeasible apart")

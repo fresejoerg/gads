@@ -1225,10 +1225,11 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
                            "form them is a decision about what the labels mean, which GADS "
                            "does not make for you."),
                    "options": [
-                       f"Keep two classes and drop the rest: add `target_classes: [{top2[0]}, "
-                       f"{top2[1]}]` to the spec (the two most frequent; drops {n_other:,} "
-                       f"rows with other labels; or name another pair) and relaunch. The "
-                       f"step then calls gads_follow_manifest(..., keep_classes=...) with it.",
+                       f"Keep two classes and drop the rest: decide `target_classes: [{top2[0]}, "
+                       f"{top2[1]}]` (the two most frequent; drops {n_other:,} rows with other "
+                       f"labels; or name another pair) and relaunch with it: in the spec's "
+                       f"frontmatter, or as the re-run's decision. The step then keeps only "
+                       f"those labels (gads_follow_manifest keep_classes).",
                        f"Model all {n_cls} classes: relaunch as multiclass classification.",
                        "Merge a label into one of the classes: say which in the objective "
                        "(GADS never merges labels silently)."]}

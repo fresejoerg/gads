@@ -22,6 +22,26 @@ NARRATIVE_PREFIX = "[INFEASIBLE]"
 KINDS = ("needs_decision", "impossible")
 
 
+# Decisions a user can hand a launch (approach_docs/045 §8): the answer to a `needs_decision`
+# stop. They win over the spec, are written into the stage's workflow_spec.md and bound in the
+# kernel, so they hold whether or not a model writes the call.
+DECISION_KEYS = ("target_classes",)
+
+
+def validate_decisions(decisions: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The accepted decisions, or ValueError naming what is wrong."""
+    out: Dict[str, Any] = {}
+    for k, v in (decisions or {}).items():
+        if k not in DECISION_KEYS:
+            raise ValueError(f"unknown decision {k!r}; known: {', '.join(DECISION_KEYS)}")
+        if k == "target_classes":
+            if (not isinstance(v, list) or len(v) < 2
+                    or not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in v)):
+                raise ValueError("target_classes must be a list of at least 2 labels (numbers or strings)")
+        out[k] = v
+    return out
+
+
 def extract(stdout: str) -> Tuple[str, Optional[Dict[str, Any]]]:
     """Strip GADS_INFEASIBLE lines from stdout. Returns (clean stdout, last record or None)."""
     if not stdout or PREFIX not in stdout:

@@ -717,6 +717,9 @@ class StageRerunRequest(BaseModel):
     objective: Optional[str] = None   # default: the stage's own instruction
     name: Optional[str] = None
     launch: bool = True
+    # The user's answer to a needs_decision stop (approach_docs/045 §8), e.g.
+    # {"target_classes": [0.0, 1.0]}. Wins over the drafted spec; see infeasibility.DECISION_KEYS.
+    decisions: Optional[Dict[str, Any]] = None
 
 
 @app.post("/projects/{project_id}/stages/{stage_no}/rerun")
@@ -741,6 +744,10 @@ async def rerun_stage(project_id: uuid.UUID, stage_no: int, req: StageRerunReque
         objective = (req.objective or rows[stage_no - 1].content or "").strip()
         if not objective:
             raise HTTPException(status_code=400, detail="The stage has no instruction; pass objective")
+        try:
+            decisions = infeasibility.validate_decisions(req.decisions)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         owner_id = src.owner_id
         src_state = src.last_state_json or {}
         src_name = src.name
@@ -751,8 +758,9 @@ async def rerun_stage(project_id: uuid.UUID, stage_no: int, req: StageRerunReque
     with Session(engine) as s:
         new = Project(name=req.name or f"{src_name} · re-run of stage {stage_no}", objective=objective,
                       owner_id=owner_id,
-                      last_state_json={k: src_state[k] for k in ("fast_mode", "disable_recipes", "__schemas__")
-                                       if k in src_state})
+                      last_state_json={**{k: src_state[k] for k in ("fast_mode", "disable_recipes", "__schemas__")
+                                          if k in src_state},
+                                       **({"decisions": decisions} if decisions else {})})
         s.add(new)
         s.commit()
         s.refresh(new)
@@ -1793,6 +1801,29 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         session.commit()
 
         print(f"  [SpecDrafter] Formalized objective: {formalized_objective[:80]}...", flush=True)
+
+        # The user's decisions (approach_docs/045 §8) win over whatever the spec says, and are
+        # written into this stage's spec so the record shows what the run was told.
+        with Session(engine) as session:
+            _p_dec = session.get(Project, project_id)
+            _decisions = dict(((_p_dec.last_state_json or {}).get("decisions") or {}) if _p_dec else {})
+        _decisions = {k: v for k, v in _decisions.items() if k in infeasibility.DECISION_KEYS}
+        if _decisions:
+            spec_hints.update(_decisions)
+            try:
+                _txt = workflow_spec_path.read_text(encoding="utf-8") if workflow_spec_path.exists() else ""
+                _fm, _body = {}, _txt
+                if _txt.startswith("---"):
+                    _parts = _txt.split("---", 2)
+                    if len(_parts) >= 3:
+                        _fm, _body = (yaml.safe_load(_parts[1]) or {}), _parts[2]
+                _fm.update(_decisions)
+                workflow_spec_path.write_text(
+                    "---\n" + yaml.safe_dump(_fm, sort_keys=False, allow_unicode=True) + "---\n"
+                    + _body.lstrip("\n"), encoding="utf-8")
+            except Exception as _de:
+                print(f"  [SpecDrafter] could not record decisions in the spec: {_de}", flush=True)
+            print(f"  [SpecDrafter] User decisions applied: {_decisions}", flush=True)
 
         # Get disable_recipes from project state
         disable_recipes = False
