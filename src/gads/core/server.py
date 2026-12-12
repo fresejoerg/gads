@@ -1235,6 +1235,17 @@ async def _drop_stale_run_files(executor, project_id: uuid.UUID, workspace_dir: 
         print(f"  [Stages] could not clean the sandbox copy: {type(e).__name__}: {e}", flush=True)
 
 
+def _fail_open_stage_timeout(model: Optional[str]) -> float:
+    """Outer timeout of a fail-open stage call (SpecDrafter, CompletenessVerifier).
+
+    A flat 120 s cut off local_model, whose calls get 600 s of their own (llm.py): on
+    2026-12-12 the SpecDrafter on inkling-2-mini was cancelled after 127 s, the run fell
+    back to a minimal spec without `target_column`, and the native fallback of
+    follow_eda_manifest could not find the target (run 0c86461f). Slightly above the call's
+    own timeout for local models, so that one fires first."""
+    return 660.0 if "local_model" in str(model or "") else 120.0
+
+
 def _run_task_type(spec_hints: Dict[str, Any], intent: Any,
                    intent_from_pin: bool = False) -> Optional[str]:
     """The run's canonical task label for natives (`task_type` in the kernel): the spec's own
@@ -1716,7 +1727,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         files_with_schemas=files_schema_str,
                         available_recipe_ids=available_recipe_ids
                     )),
-                    timeout=120.0
+                    timeout=_fail_open_stage_timeout(spec_model)
                 )
                 spec_draft = spec_res.content
                 spec_span.end(output=spec_draft.model_dump())
@@ -3454,7 +3465,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             produced_artifact_names=[f["name"] for f in current_files_meta],
                             metrics_json=metrics_data
                         )),
-                        timeout=120.0
+                        timeout=_fail_open_stage_timeout(cv_model)
                     )
                     cv_out = cv_res.content
                     cv_span.end(output=cv_out.model_dump())
