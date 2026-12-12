@@ -594,6 +594,17 @@ def _gads_traced(_fn, _name):
             return _res
         except BaseException as _e:
             _ok = False; _err = type(_e).__name__ + ": " + str(_e)[:300]
+            # Infeasibility (approach_docs/045): a native found the request impossible on
+            # this data. Report its record once, tagged with this native as the source; the
+            # executor trusts only records printed here (core/infeasibility.py).
+            _rec = getattr(_e, "gads_infeasible", None)
+            if isinstance(_rec, dict) and not getattr(_e, "_gads_reported", False):
+                try:
+                    print("GADS_INFEASIBLE:" + _j.dumps(dict(_rec, source=_name), default=str),
+                          flush=True)
+                    _e._gads_reported = True
+                except Exception:
+                    pass
             raise
         finally:
             _summary = {}

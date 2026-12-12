@@ -150,6 +150,9 @@ def create_master_reports(
         # still attached to their session.
         sections = report_sections.build_sections(list(tasks))
         run_usage = report_sections.run_totals(list(tasks))
+        # Read from the tasks, so rebuild_dashboard shows the same banner (approach_docs/045).
+        from gads.core.infeasibility import from_tasks as _infeasible_from_tasks
+        infeasible = _infeasible_from_tasks(tasks)
 
     # We also need the inverse: Figure N -> Filename
     figure_label_to_artifact = {v.lower(): k for k, v in artifact_to_figure_label.items()}
@@ -182,7 +185,7 @@ def create_master_reports(
     # 2. Markdown research report — the same section order as the dashboard, so the two
     # artefacts describe the run identically.
     md_content = _build_markdown(project_id, narrative, takeaways, key_metrics,
-                                 sections, orphan_cards, run_usage, provenance)
+                                 sections, orphan_cards, run_usage, provenance, infeasible)
     with open(os.path.join(workspace_dir, "research_report.md"), "w") as f:
         f.write(md_content)
 
@@ -225,6 +228,7 @@ def create_master_reports(
         fmt_tokens=report_sections.format_tokens_value,
         key_metrics=key_metrics,
         followups=followup_views,
+        infeasible=infeasible,
     )
 
     with open(os.path.join(workspace_dir, "final_dashboard.html"), "w") as f:
@@ -234,10 +238,15 @@ def create_master_reports(
 
 
 def _build_markdown(project_id, narrative, takeaways, key_metrics, sections, orphan_cards,
-                    run_usage=None, provenance=None):
+                    run_usage=None, provenance=None, infeasible=None):
     """Markdown twin of the dashboard: same sections, same order, same gaps."""
     from gads.core.usage import format_cost, format_tokens
-    md = [f"# Research Report: Project {project_id}", "", "## Executive Summary", narrative, ""]
+    md = [f"# Research Report: Project {project_id}", ""]
+    if infeasible:
+        from gads.core.infeasibility import format_statement
+        md += ["> " + line if line else ">" for line in format_statement(infeasible).split("\n")]
+        md += [""]
+    md += ["## Executive Summary", narrative, ""]
     if key_metrics:
         md += ["## Key Metrics", ""]
         md += [f"- **{k.replace('_', ' ')}**: {v}" for k, v in key_metrics.items()]

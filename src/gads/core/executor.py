@@ -19,6 +19,7 @@ from gads.core.error_ledger import (
 from gads.core.llm import (CodeGenerationError, LocalModelUnloaded, LocalModelUnavailable,
                            await_local_model, MAX_LOCAL_MODEL_RECOVERIES)
 from gads.core.stdout_clean import clean_stdout
+from gads.core import infeasibility as _infeasibility
 from sqlmodel import Session
 
 # Estimator methods whose reassignment rewrites behaviour for every user of the class.
@@ -1094,6 +1095,8 @@ del __gads_fp
             _np_result = await self._run_native_fallback(
                 fallback_native, fallback_call, project_id, session_id,
                 invocation="native_primary")
+            if _np_result is not None and _np_result.infeasible:
+                return _np_result, self.coder.model   # infeasible: no model attempt either
             if _np_result is not None:
                 return _np_result, f"native_primary:{fallback_native}"
             # The native failed. Fall through to the model rather than failing the node —
@@ -1365,6 +1368,8 @@ del __gads_fp
                     exec_result.code = current_code # Attach ORIGINAL code for persistence
                     exec_result.stdout, _native_spans = _extract_native_spans(exec_result.stdout)
                     _record_native_spans(_native_spans, "model_code")
+                    exec_result.stdout, _inf_rec = _infeasibility.extract(exec_result.stdout)
+                    exec_result.infeasible = _infeasibility.confirmed(exec_result.error, _inf_rec)
                     
                     # Parse Semantic Insights
                     if "GADS_INSIGHTS_JSON:" in exec_result.stdout:
@@ -1490,6 +1495,19 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                 # execution into a failure, and it must get the same feedback, ledger entry
                 # and same-reason accounting as any other (previously a drift error fell
                 # through here unhandled, with no feedback and no attempt counted).
+                # INFEASIBLE (approach_docs/045): a native found the request impossible on
+                # this data. Retrying cannot change the data, a fallback would hit the same
+                # check, and it is not a coding mistake, so: no retry, no fallback, no
+                # error-ledger "pitfall". The workflow stops the run and reports it.
+                if exec_result.error is not None and exec_result.infeasible:
+                    _inf = exec_result.infeasible
+                    print(f"    [Executor] ⛔ Infeasible ({_inf.get('code')}, from "
+                          f"{_inf.get('source')}): {_infeasibility.headline(_inf)}. "
+                          f"Stopping this step without retry or fallback.", flush=True)
+                    self._capture_attempt("infeasible", coder_res.content.code, current_code,
+                                          f"{_inf.get('code')}: {_infeasibility.headline(_inf)}",
+                                          task_id, task_description, recipe_id)
+                    return exec_result, coder_res.model_used
                 if exec_result.error is not None:
                     ename = exec_result.error.get("ename", "Error")
                     evalue = exec_result.error.get("evalue", "Unknown error")
@@ -1685,6 +1703,10 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                 return exec_result, self.coder.model
             fb_result = await self._run_native_fallback(
                 fallback_native, fallback_call, project_id, session_id)
+            if fb_result is not None and fb_result.infeasible:
+                # The model never reached the check (8e48d151); the native did. The step's
+                # failure is the data's, not the model's: report it as infeasible.
+                return fb_result, self.coder.model
             if fb_result is not None:
                 if error_history:
                     record_resolution(recipe_id, recipe_version, task_description,
@@ -1703,7 +1725,9 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                                    invocation: str = "native_fallback"):
         """Inject one native's source into the live kernel and run its canonical call to
         satisfy a node whose model codegen exhausted retries. Returns a successful
-        ExecutionResult, or None if the native is unavailable / the fallback itself errored.
+        ExecutionResult, a failed one carrying `.infeasible` when the native found the request
+        impossible on this data (approach_docs/045), or None if the native is unavailable / the
+        fallback itself errored.
         Best-effort: never raises."""
         try:
             from gads.knowledge.native import NATIVE_SOURCE
@@ -1749,6 +1773,12 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
         fb_result.code = fallback_call
         fb_result.stdout, _fb_spans = _extract_native_spans(fb_result.stdout)
         _record_native_spans(_fb_spans, invocation)
+        fb_result.stdout, _fb_inf = _infeasibility.extract(fb_result.stdout)
+        fb_result.infeasible = _infeasibility.confirmed(fb_result.error, _fb_inf)
+        if fb_result.error is not None and fb_result.infeasible:
+            print(f"    [Executor] ⛔ Native '{fallback_native}' found the request infeasible: "
+                  f"{_infeasibility.headline(fb_result.infeasible)}.", flush=True)
+            return fb_result
         if fb_result.error is not None:
             print(f"    [Executor] ⚠ Native fallback '{fallback_native}' also failed: "
                   f"{fb_result.error.get('evalue', '')[:120]}", flush=True)

@@ -97,6 +97,14 @@
                            letter-spacing: 0.07em; margin-top: 2px; }
         .gap-note { background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412;
                     border-radius: 8px; padding: 14px 18px; margin: 14px 0; }
+        /* ——— Infeasible run (approach_docs/045) ——— */
+        .infeasible { background: #fef2f2; border: 1px solid #fecaca; border-left: 5px solid #dc2626;
+                      color: #7f1d1d; border-radius: 8px; padding: 18px 22px; margin: 0 0 32px; }
+        .infeasible h2 { color: #991b1b; font-size: 1.25rem; margin: 0 0 10px; border: 0; padding: 0; }
+        .infeasible dt { font-weight: 600; margin-top: 8px; }
+        .infeasible dd { margin: 2px 0 0; }
+        .infeasible ol { margin: 4px 0 0; padding-left: 22px; }
+        .infeasible .src { font-size: 0.8rem; opacity: 0.75; margin-top: 12px; }
     </style>
 </head>
 <body>
@@ -110,6 +118,24 @@
                 </div>
 
                 <div class="report-body">
+                    {% if infeasible %}
+                    {# The run stopped because the data cannot satisfy the request
+                       (core/infeasibility.py). Rendered from the record, never from prose. #}
+                    <div class="infeasible" role="alert">
+                        <h2>This run stopped: {{ (infeasible.headline or infeasible.code) | string | replace("`", "") | e }}</h2>
+                        <dl>
+                            {% if infeasible.asked %}<dt>Asked</dt><dd>{{ (infeasible.asked) | string | replace("`", "") | e }}</dd>{% endif %}
+                            {% if infeasible.evidence %}<dt>The data</dt>
+                            <dd>{% for k, v in infeasible.evidence.items() %}{{ (k) | string | replace("`", "") | e }}: {% if v is mapping %}{% for a, b in v.items() %}<code>{{ (a) | string | replace("`", "") | e }}</code> {{ (b) | string | replace("`", "") | e }}{% if not loop.last %} · {% endif %}{% endfor %}{% else %}{{ (v) | string | replace("`", "") | e }}{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</dd>{% endif %}
+                            {% if infeasible.why %}<dt>Why that blocks it</dt><dd>{{ (infeasible.why) | string | replace("`", "") | e }}</dd>{% endif %}
+                            {% if infeasible.options %}<dt>Ways forward</dt>
+                            <dd><ol>{% for o in infeasible.options %}<li>{{ (o) | string | replace("`", "") | e }}</li>{% endfor %}</ol></dd>{% endif %}
+                        </dl>
+                        <div class="src">Detected by <code>{{ (infeasible.source) | string | replace("`", "") | e }}</code> ({{ (infeasible.code) | string | replace("`", "") | e }};
+                            {{ "needs your decision" if infeasible.kind == "needs_decision" else "not possible on this data" }}).
+                            Steps after it did not run.</div>
+                    </div>
+                    {% endif %}
                     {% if key_metrics %}
                     <div class="metrics-panel">
                         <h2>Key Metrics</h2>

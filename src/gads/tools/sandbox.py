@@ -22,6 +22,7 @@ class ExecutionResult(BaseModel):
     kernel_state: Dict[str, Any] = {} # New field for state introspection
     semantic_insights: List[Dict[str, Any]] = [] # Insights emitted via gads_emit_insight
     sync_stats: Dict[str, Any] = {}  # workspace sync of this call (isolated backends only)
+    infeasible: Optional[Dict[str, Any]] = None  # set by the executor (approach_docs/045)
 
 class CodeValidator:
     """Proactively scans code for security and syntax issues."""

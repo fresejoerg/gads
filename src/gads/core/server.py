@@ -28,6 +28,7 @@ from gads.agents.spec_drafter import SpecDrafterAgent, SpecDraftInput
 from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
 from gads.core import critique_ledger
+from gads.core import infeasibility
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
 from gads.core.executor import ExecutionManager
 from gads.tools.sandbox import make_sandbox, bind_project, project_backend
@@ -1367,6 +1368,8 @@ def _finalize_workflow_trace(trace, project_id: uuid.UUID, prompt_version: str, 
             outcome = "cancelled"
         elif proj.narrative.startswith("[HALTED]"):
             outcome = "failed"
+        elif proj.narrative.startswith(infeasibility.NARRATIVE_PREFIX):
+            outcome = "infeasible"
     status_counts: Dict[str, int] = {}
     for t in tasks:
         status_counts[t.status] = status_counts.get(t.status, 0) + 1
@@ -2296,6 +2299,9 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         final_exec_failed = False
         critique = None  # final Critique verdict; None if the run never reached it
         dial_info = None  # delegation-dial rung info (approach_docs/013), set per plan
+        # Set when a step found the request infeasible on this data (approach_docs/045): the
+        # run stops without a replan and the report states why (core/infeasibility.py).
+        run_infeasible = None
 
         while workflow_attempt < MAX_WORKFLOW_ATTEMPTS:
             workflow_attempt += 1
@@ -3039,6 +3045,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     # reached only after the local model provably could not do it. See
                     # approach_docs/019.
                     if (res.error and _fb_mode in ("cloud", "native_then_cloud")
+                            and not res.infeasible  # the data, not the model: a cloud model meets the same wall
                             and not str(model_used).startswith("native_fallback")
                             and get_local_only()):
                         try:
@@ -3105,6 +3112,25 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             session.commit()
                             hub.create_outbox_event("ARTIFACT_CREATED", {"type": "handover_bundle", "description": art.description, "content_json": art.content_json})
                             break 
+
+                        # 1b. Infeasible (approach_docs/045): the data cannot satisfy the
+                        # request. Not escalated, not retried, and the run stops after this
+                        # step; the statement is the task's error and the report's banner.
+                        if res.error and res.infeasible:
+                            run_infeasible = res.infeasible
+                            _inf_msg = infeasibility.format_statement(res.infeasible, markdown=False)
+                            hub.fail_task(task_id, _inf_msg, result={
+                                "stdout": res.stdout, "stderr": res.stderr, "code": res.code,
+                                "model_used": model_used, "infeasible": res.infeasible})
+                            hub.create_outbox_event("TASK_INFEASIBLE", {
+                                "task_id": str(task_id), "description": desc[:120],
+                                "code": res.infeasible.get("code"),
+                                "headline": infeasibility.headline(res.infeasible)})
+                            task_span.end(output={"infeasible": res.infeasible})
+                            session.commit()
+                            print(f"  [Workflow] ⛔ Infeasible: {infeasibility.headline(res.infeasible)}. "
+                                  f"Stopping the run after this step (no replan).", flush=True)
+                            break
 
                         # 2. Handle Errors & Contract Violations
                         if res.error:
@@ -3321,7 +3347,8 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             # upstream nodes on the next attempt instead of re-running the whole DAG; only the
             # failed node + its downstream re-run. Falls through to synthesis (report what we
             # have) once attempts are exhausted.
-            if (failed_tasks or pending_tasks) and workflow_attempt < MAX_WORKFLOW_ATTEMPTS:
+            # An infeasible request is not replanned: no plan changes the data (045).
+            if run_infeasible is None and (failed_tasks or pending_tasks) and workflow_attempt < MAX_WORKFLOW_ATTEMPTS:
                 print(f"  [Workflow] ↻ Replanning after execution failure "
                       f"(attempt {workflow_attempt}/{MAX_WORKFLOW_ATTEMPTS}).", flush=True)
                 continue
@@ -3563,6 +3590,13 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     _sections_brief = format_sections_for_prompt(build_report_sections(list(all_tasks)))
                     if _sections_brief:
                         context += "\n\n" + _sections_brief
+                    if run_infeasible:
+                        context += (
+                            "\n\n### THE RUN STOPPED: THE REQUEST IS INFEASIBLE ON THIS DATA\n"
+                            + infeasibility.format_statement(run_infeasible, markdown=False)
+                            + "\nLead the narrative with this, in plain words: what was asked, "
+                              "what the data shows, and the ways forward. Do not present the "
+                              "unfinished steps as results or as a model failure.")
 
                     try:
                         synthesizer = SynthesizerAgent(model=synthesizer_model)
@@ -3767,7 +3801,10 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             ).all()
             for _t in leftover:
                 _t.status = "failed"
-                _t.error = ("Workflow exhausted max planning attempts; task never ran." if _exhausted
+                _t.error = (f"Blocked: an earlier step found the request infeasible "
+                            f"({infeasibility.headline(run_infeasible)}); task never ran."
+                            if run_infeasible else
+                            "Workflow exhausted max planning attempts; task never ran." if _exhausted
                             else "Superseded by a later planning attempt; task never ran.")
                 session.add(_t)
             if leftover:
@@ -3823,6 +3860,9 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             proj = session.get(Project, project_id)
             if proj:
                 proj.narrative = final_synth.narrative if final_synth else "Workflow halted."
+                if run_infeasible:
+                    proj.narrative = infeasibility.narrative(
+                        run_infeasible, final_synth.narrative if final_synth else None)
                 proj.takeaways = final_synth.key_takeaways if final_synth else ["No takeaways."]
             
             rtask = session.get(Task, reporting_task.id)
@@ -3957,6 +3997,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     _nfail = len(_ss.exec(_fq).all())
                 _status = ("cancelled" if "[CANCELLED]" in _narr else
                            "halted" if "[HALTED]" in _narr else
+                           "infeasible" if _narr.startswith(infeasibility.NARRATIVE_PREFIX) else
                            "failed" if _nfail else "completed")
                 _rid = (_ctx.get("recipe_id") if isinstance(_ctx, dict) else None)
                 _rec = registry.get_recipe(_rid) if _rid else None

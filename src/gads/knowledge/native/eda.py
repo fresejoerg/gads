@@ -1119,8 +1119,9 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
     - `keep_classes=[a, b, ...]` keeps only those target labels (rows with any other label
       are dropped and counted);
     - when the run's task (`task_type` bound in the kernel) is classification.binary, the
-      remaining target must have exactly 2 classes, else a ValueError lists the class counts:
-      an extra code (e.g. -1 for "indeterminate") is a decision, never merged silently.
+      remaining target must have exactly 2 classes, else it raises GadsInfeasible (a
+      ValueError) with the class counts: an extra code (e.g. -1 for "indeterminate") is a
+      decision, never merged silently, and the run stops with that statement.
 
     Returns dict: X_train, y_train, X_test, y_test, X_val, y_val (None without a val
     partition), X, y (train + test, for steps that want the whole modelling table),
@@ -1195,13 +1196,46 @@ def gads_follow_manifest(manifest_path, target_column=None, task="classification
     class_counts = ({str(k): int(v) for k, v in df[target].value_counts().items()}
                     if is_clf else {})
     if is_clf and run_task == "classification.binary" and len(class_counts) != 2:
-        raise ValueError(
-            f"this run's task is classification.binary, but target '{target}' has "
-            f"{len(class_counts)} classes after dropping missing labels: {class_counts}. "
-            f"Decide which labels form the binary problem and call "
-            f"gads_follow_manifest(..., keep_classes=[<negative>, <positive>]); rows with "
-            f"other labels are dropped and reported. Do not merge an unexplained code into a "
-            f"class silently.")
+        # Infeasible as asked (approach_docs/045): retrying cannot change the data, so this
+        # stops the run with a statement instead of being retried as a code error. The
+        # tracing wrapper reports `gads_infeasible`; the message stays readable on its own.
+        class GadsInfeasible(ValueError):
+            """The data cannot satisfy the request as stated (approach_docs/045)."""
+        n_cls = len(class_counts)
+        evidence = {"target": target, "classes after dropping missing labels": class_counts,
+                    "rows with a missing label (dropped)": n_missing_target}
+        if dropped_classes:
+            evidence["rows dropped by keep_classes"] = dropped_classes
+        asked = f"binary classification (classification.binary) of `{target}`"
+        if n_cls > 2:
+            top2 = sorted(class_counts, key=lambda k: -class_counts[k])[:2]
+            n_other = sum(v for k, v in class_counts.items() if k not in top2)
+            rec = {"code": "target_not_binary", "kind": "needs_decision",
+                   "headline": f"the target `{target}` has {n_cls} classes, not 2",
+                   "asked": asked, "evidence": evidence,
+                   "why": ("a binary classifier needs exactly two classes, and which labels "
+                           "form them is a decision about what the labels mean, which GADS "
+                           "does not make for you."),
+                   "options": [
+                       f"Keep two classes and drop the rest: decide keep_classes=[{top2[0]}, "
+                       f"{top2[1]}] (the two most frequent; drops {n_other:,} rows with "
+                       f"other labels) or another pair, and relaunch with that decision.",
+                       f"Model all {n_cls} classes: relaunch as multiclass classification.",
+                       "Merge a label into one of the classes: say which in the objective "
+                       "(GADS never merges labels silently)."]}
+        else:
+            rec = {"code": "target_constant", "kind": "impossible",
+                   "headline": f"the target `{target}` has {n_cls} class after dropping "
+                               f"missing labels",
+                   "asked": asked, "evidence": evidence,
+                   "why": "a classifier needs at least two classes to learn from.",
+                   "options": ["Check that the target column is the right one.",
+                               "Use data in which both outcomes occur."]}
+        err = GadsInfeasible(
+            f"{rec['headline']}: {class_counts}. {rec['why']} Ways forward: "
+            + " | ".join(rec["options"]))
+        err.gads_infeasible = rec
+        raise err
 
     if not manifest.get("split"):
         manifest["split"] = ({"method": "stratified", "stratify_by": target} if is_clf
