@@ -4,7 +4,9 @@ Before, the Coder's retry got only "ValueError: <message>" and had to guess whic
 raised it (run 2c1be036, tick labels). Covers: a plain statement, an error inside a function the
 step defined (call site + inner line), an error deep inside a library (library frames skipped),
 SyntaxError / IndentationError (no arrow), the note format, and that a long message cannot push
-the failing line and the fix out of the 1200-char cap. Uses the live local sandbox for real
+the failing line and the fix out of the 1200-char cap; the failed attempt's printed output; and,
+after a structure error, the variable probe (core/retry_probe.py: what the failing line's
+variables hold, run e926347b). Uses the live local sandbox for real
 IPython tracebacks; without it, only the offline cases run.
 
     PYTHONPATH=src uv run python scripts/test_retry_feedback.py
@@ -18,6 +20,7 @@ import httpx
 from gads.core.error_ledger import remedy_for
 from gads.core.executor import (_failing_line_note, _truncate_error_msg, failing_lines, output_tail,
                                 render_error_feedback, OUTPUT_TAIL_LINES, OUTPUT_TAIL_CHARS)
+from gads.core import retry_probe as rp
 
 URL = os.environ.get("GADS_SANDBOX_URL", "http://localhost:8000").rstrip("/")
 failures = []
@@ -64,6 +67,31 @@ check("output attached to the latest attempt only",
       fb.index("Attempt 2") < fb.index("OUTPUT PRINTED BEFORE THE ERROR") and "up     3" in fb, fb)
 check("no output -> no output block", "OUTPUT PRINTED" not in render_error_feedback(["E1: a"]))
 
+print("1c. variable probe targets (look before retrying)")
+check("structure errors probed", all(rp.is_structure_error(e) for e in
+      ("KeyError", "AttributeError", "TypeError", "IndexError")))
+check("shape ValueError probed, value ValueError not",
+      rp.is_structure_error("ValueError", "Length of values (3) does not match length of index (5)")
+      and not rp.is_structure_error("ValueError", "math domain error")
+      and not rp.is_structure_error("ZeroDivisionError", "division by zero"))
+got = rp.probe_targets(['trends = [s.get("trend", "") for s in viz["summary"].values()]'])
+check("e926347b line: the subscript chain, not the loop variable or the target",
+      got == ["viz['summary']", "viz"], got)
+got = rp.probe_targets(["out = res['a']['b'] + res['a'] + len(rows) + pd.concat(frames)"])
+check("longest chain kept, builtins and module aliases skipped",
+      got == ["res['a']['b']", "res", "rows", "frames"], got)
+got = rp.probe_targets(["for k, v in summary.items():"])
+check("a block header parses; its loop variables are not probed", got == ["summary"], got)
+got = rp.probe_targets(["x = d[key]", "w = a + b + c + e + f"])
+check("non-constant subscript -> the base only; capped", got == ["d", "key", "a", "b"], got)
+check("unparsable line -> nothing", rp.probe_targets(["foo(("]) == [])
+note = rp.probe_note({"viz['summary']": "DataFrame shape=(2, 2)\n  a  b\n0 1  2", "viz": "dict with 1 keys"})
+check("note: one entry per expression, the DataFrame head indented under it",
+      "viz['summary'] = DataFrame shape=(2, 2)\n          a  b" in note and "viz = dict" in note, note)
+check("note capped", len(rp.probe_note({"x": "y" * 2000})) < rp.NOTE_CHARS + 200)
+fb = render_error_feedback(["E1: a"], "", note)
+check("probe attached after the latest attempt", fb.index("Attempt 1") < fb.index("HOLD NOW"), fb)
+
 print("2. live sandbox tracebacks")
 try:
     httpx.get(f"{URL}/health", timeout=5).raise_for_status()
@@ -104,6 +132,46 @@ else:
         e = tb_of("import pandas as pd\ndf = pd.DataFrame({'a': [1]})\nv = df['b']\n")
         check("KeyError deep in pandas -> the step's own line", failing_lines(e.get("traceback")) ==
               ["v = df['b']"], failing_lines(e.get("traceback")))
+        def probe(code):
+            e = tb_of(code)
+            targets = rp.probe_targets(failing_lines(e.get("traceback")))
+            d = httpx.post(f"{URL}/execute", json={"code": rp.probe_code(targets), "session_id": sid,
+                                                   "timeout": 15}, timeout=60).json()
+            return e, targets, rp.parse_probe(d.get("stdout")), d
+        e, targets, got, d = probe(
+            "import pandas as pd\ns = 'stale global'\n"
+            "viz = {'summary': pd.DataFrame({'series': ['s1', 's2'], 'trend': ['up', 'down']}), 'n': 2}\n"
+            "trends = [s.get('trend', '') for s in viz['summary'].values()]\n")
+        desc = got.get("viz['summary']", "")
+        check("e926347b replay: the retry sees viz['summary'] is a DataFrame with its columns",
+              desc.startswith("DataFrame shape=(2, 2)") and "'trend':object" in desc and "up" in desc,
+              (e.get("ename"), targets, got, d.get("stderr")))
+        check("...and viz is a dict of DataFrame and int",
+              got.get("viz") == "dict with 2 keys: 'summary': DataFrame, 'n': int", got)
+        check("...not the comprehension variable s (a stale global)", "s" not in got, got)
+        chk = httpx.post(f"{URL}/execute", json={"code": "print('_gads_varprobe' in globals())",
+                                                 "session_id": sid, "timeout": 15}, timeout=60).json()
+        check("the probe leaves nothing in the kernel", chk.get("stdout", "").strip() == "False", chk)
+        e, targets, got, _ = probe("res = None\nres.fit()\n")
+        check("NoneType target described", got.get("res") == "NoneType: None", got)
+        e, targets, got, _ = probe("import numpy as np\narr = np.zeros((3, 4))\nrow = arr[5]\n")
+        check("array shape described", got.get("arr") == "ndarray shape=(3, 4) dtype=float64", got)
+        e, targets, got, _ = probe("def f(local_df):\n    return local_df['x']\n\nf({'y': 1})\n")
+        check("function locals skipped (not in the kernel); callables not described",
+              "local_df" not in got and "f" not in got, (targets, got))
+        # The executor's own wiring (fail-open, so a broken call would otherwise go unnoticed).
+        import asyncio
+        from gads.core.executor import ExecutionManager
+        from gads.tools.sandbox import make_sandbox
+        e = tb_of("import pandas as pd\nviz = {'summary': pd.DataFrame({'trend': ['up']})}\n"
+                  "t = viz['summary'].get('x')['y']\n")
+        em = ExecutionManager.__new__(ExecutionManager)
+        em.sandbox = make_sandbox()
+        note = asyncio.run(em._variable_probe(e.get("ename"), e.get("evalue"), e, sid, sid))
+        check("ExecutionManager._variable_probe returns the note",
+              "HOLD NOW" in note and "viz['summary'] = DataFrame shape=(1, 1)" in note, (e.get("ename"), note))
+        check("...and nothing for a non-structure error",
+              asyncio.run(em._variable_probe("ZeroDivisionError", "division by zero", e, sid, sid)) == "")
     finally:
         httpx.post(f"{URL}/sessions/{sid}/reset", timeout=30)
 

@@ -20,6 +20,7 @@ from gads.core.llm import (CodeGenerationError, LocalModelUnloaded, LocalModelUn
                            await_local_model, MAX_LOCAL_MODEL_RECOVERIES)
 from gads.core.stdout_clean import clean_stdout
 from gads.core import infeasibility as _infeasibility
+from gads.core import retry_probe as _retry_probe
 from sqlmodel import Session
 
 # Estimator methods whose reassignment rewrites behaviour for every user of the class.
@@ -906,15 +907,18 @@ def output_tail(stdout) -> str:
     return tail
 
 
-def render_error_feedback(error_history, last_output: str = "") -> str:
+def render_error_feedback(error_history, last_output: str = "", last_probe: str = "") -> str:
     """Every failed attempt's entry (each capped by _truncate_error_msg), most recent last;
-    the most recent one also gets what it printed before failing. Only the latest: older
-    output is stale and would cost a small model's context on every retry."""
+    the most recent one also gets what it printed before failing and, after a structure
+    error, what the failing line's variables hold (retry_probe). Only the latest: older
+    output and kernel state are stale and would cost a small model's context on every retry."""
     out = "\n".join(f"  Attempt {i + 1} — {_truncate_error_msg(m)}"
                      for i, m in enumerate(error_history))
     if last_output:
         out += ("\n    OUTPUT PRINTED BEFORE THE ERROR (last lines):\n"
                 + "\n".join("      " + ln for ln in last_output.split("\n")))
+    if last_probe:
+        out += last_probe
     return out
 
 
@@ -1048,6 +1052,26 @@ del __gads_fp
                     before, after = before[:200] + "…", after[:200] + "…"
                 drifted.append(f"`{n}` changed inside: {before} -> {after}")
         return drifted
+
+    async def _variable_probe(self, ename, evalue, error, project_id, session_id) -> str:
+        """After a structure error, describe what the failing line's variables hold
+        (core/retry_probe.py), for the retry. Fail-open: any problem returns ""."""
+        try:
+            if not _retry_probe.is_structure_error(ename, evalue):
+                return ""
+            targets = _retry_probe.probe_targets(failing_lines((error or {}).get("traceback")))
+            if not targets:
+                return ""
+            probe = await asyncio.wait_for(self.sandbox.execute(
+                _retry_probe.probe_code(targets), project_id=project_id,
+                session_id=session_id, timeout=15.0), timeout=client_wait(15.0))
+            described = _retry_probe.parse_probe(probe.stdout)
+            if described:
+                print(f"    [Executor] 🔎 Variable probe for the retry: "
+                      f"{', '.join(described)}", flush=True)
+            return _retry_probe.probe_note(described)
+        except Exception:
+            return ""
 
     async def _missing_outputs(self, names, kernel_state, project_id, session_id) -> list:
         """Declared outputs not bound in the kernel after a successful execution.
@@ -1641,7 +1665,10 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     # sees EVERY prior error (most recent last), so it can avoid all the
                     # dead ends it has already hit, not just the latest one.
                     error_history.append(attempt_msg)
-                    error_feedback = render_error_feedback(error_history, output_tail(exec_result.stdout))
+                    error_feedback = render_error_feedback(
+                        error_history, output_tail(exec_result.stdout),
+                        await self._variable_probe(ename, evalue, exec_result.error,
+                                                   project_id, session_id))
                     previous_code = current_code
 
                     # Persist to the cross-run error ledger (recipe-scoped, structural only)
