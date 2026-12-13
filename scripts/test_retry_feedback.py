@@ -16,7 +16,8 @@ import uuid
 import httpx
 
 from gads.core.error_ledger import remedy_for
-from gads.core.executor import _failing_line_note, _truncate_error_msg, failing_lines
+from gads.core.executor import (_failing_line_note, _truncate_error_msg, failing_lines, output_tail,
+                                render_error_feedback, OUTPUT_TAIL_LINES, OUTPUT_TAIL_CHARS)
 
 URL = os.environ.get("GADS_SANDBOX_URL", "http://localhost:8000").rstrip("/")
 failures = []
@@ -48,6 +49,21 @@ check("a long message cannot push the failing line out of the cap",
       "FAILING LINE: ax.set_xticklabels(cols[i])" in capped, capped[-700:])
 check("...nor the fix", "single call" in capped, capped[-500:])
 
+print("1b. printed output of the failed attempt (run e926347b)")
+noisy = ("start\n" + "\r".join(f"progress {i}%" for i in range(100)) + "\n"
+         "GADS_METRICS_JSON: {}\nGADS_NATIVE_SPAN: {}\n\n" + "\n".join(f"line {i}" for i in range(20)))
+t = output_tail(noisy)
+check("progress redraws collapsed, GADS lines and blanks dropped",
+      "progress 0%" not in t and "GADS_" not in t and "\n\n" not in t, t)
+check(f"at most {OUTPUT_TAIL_LINES} lines, the last ones", t.split("\n") == [f"line {i}" for i in range(12, 20)], t)
+check(f"at most {OUTPUT_TAIL_CHARS} chars", len(output_tail("x" * 150 + "\n") * 1) <= OUTPUT_TAIL_CHARS + 1
+      and len(output_tail("\n".join("y" * 150 for _ in range(8)))) <= OUTPUT_TAIL_CHARS + 1)
+check("no output -> empty", output_tail(None) == "" and output_tail("") == "")
+fb = render_error_feedback(["E1: a", "E2: b"], "trend  value\nup     3")
+check("output attached to the latest attempt only",
+      fb.index("Attempt 2") < fb.index("OUTPUT PRINTED BEFORE THE ERROR") and "up     3" in fb, fb)
+check("no output -> no output block", "OUTPUT PRINTED" not in render_error_feedback(["E1: a"]))
+
 print("2. live sandbox tracebacks")
 try:
     httpx.get(f"{URL}/health", timeout=5).raise_for_status()
@@ -78,6 +94,13 @@ else:
         e = tb_of("if True:\nprint(1)\n")
         check("IndentationError -> its source line", failing_lines(e.get("traceback")) == ["print(1)"],
               failing_lines(e.get("traceback")))
+        d = httpx.post(f"{URL}/execute", json={"code": "import pandas as pd\nsummary = pd.DataFrame("
+                       "{'series': ['s1'], 'trend': ['up']})\nprint(summary)\n"
+                       "trends = [s.get('trend') for s in summary]\n", "session_id": sid, "timeout": 60},
+                       timeout=120).json()
+        t = output_tail(d.get("stdout"))
+        check("what the step printed before failing reaches the retry",
+              "trend" in t and "s1" in t and "up" in t, (t, d.get("stdout")))
         e = tb_of("import pandas as pd\ndf = pd.DataFrame({'a': [1]})\nv = df['b']\n")
         check("KeyError deep in pandas -> the step's own line", failing_lines(e.get("traceback")) ==
               ["v = df['b']"], failing_lines(e.get("traceback")))

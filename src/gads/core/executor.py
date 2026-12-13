@@ -888,6 +888,36 @@ def _failing_line_note(error: Dict[str, Any]) -> str:
     return f"\n    FAILING LINE: {lines[0]}\n    (raised inside it at: {lines[1]})"
 
 
+OUTPUT_TAIL_LINES = 8
+OUTPUT_TAIL_CHARS = 400
+
+
+def output_tail(stdout) -> str:
+    """The last lines a failed attempt printed, cleaned (progress-bar redraws collapsed, GADS
+    telemetry dropped) and capped at OUTPUT_TAIL_LINES lines / OUTPUT_TAIL_CHARS chars.
+    What the step printed just before raising usually shows the object it then misused
+    (run e926347b printed a DataFrame, then treated it as a dict on the retry)."""
+    text = clean_stdout(str(stdout or ""))
+    lines = [ln.rstrip()[:160] for ln in text.split("\n")
+             if ln.strip() and not ln.lstrip().startswith("GADS_")]
+    tail = "\n".join(lines[-OUTPUT_TAIL_LINES:])
+    if len(tail) > OUTPUT_TAIL_CHARS:
+        tail = "…" + tail[-OUTPUT_TAIL_CHARS:]
+    return tail
+
+
+def render_error_feedback(error_history, last_output: str = "") -> str:
+    """Every failed attempt's entry (each capped by _truncate_error_msg), most recent last;
+    the most recent one also gets what it printed before failing. Only the latest: older
+    output is stale and would cost a small model's context on every retry."""
+    out = "\n".join(f"  Attempt {i + 1} — {_truncate_error_msg(m)}"
+                     for i, m in enumerate(error_history))
+    if last_output:
+        out += ("\n    OUTPUT PRINTED BEFORE THE ERROR (last lines):\n"
+                + "\n".join("      " + ln for ln in last_output.split("\n")))
+    return out
+
+
 def _truncate_error_msg(msg, limit=1200):
     """Cap one attempt's error text before it is fed back to the Coder.
 
@@ -1168,7 +1198,7 @@ del __gads_fp
         if prior_feedback:
             # Targeted rerun: why the previous workflow attempt's result was not enough.
             error_history.append(f"(previous workflow attempt) {prior_feedback}")
-            error_feedback = f"  Attempt 1 — {_truncate_error_msg(error_history[0])}"
+            error_feedback = render_error_feedback(error_history)
         error_reason_counts = {}     # normalized reason -> count (a reason seen twice => stop)
         last_bad_text = ""           # last unparseable generation, for the failure payload
 
@@ -1611,10 +1641,7 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     # sees EVERY prior error (most recent last), so it can avoid all the
                     # dead ends it has already hit, not just the latest one.
                     error_history.append(attempt_msg)
-                    error_feedback = "\n".join(
-                        f"  Attempt {i + 1} — {_truncate_error_msg(m)}"
-                        for i, m in enumerate(error_history)
-                    )
+                    error_feedback = render_error_feedback(error_history, output_tail(exec_result.stdout))
                     previous_code = current_code
 
                     # Persist to the cross-run error ledger (recipe-scoped, structural only)
@@ -1644,10 +1671,7 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     "end once this step's own outputs exist."
                 )
                 error_history.append(attempt_msg)
-                error_feedback = "\n".join(
-                    f"  Attempt {i + 1} — {_truncate_error_msg(m)}"
-                    for i, m in enumerate(error_history)
-                )
+                error_feedback = render_error_feedback(error_history)
                 record_error(recipe_id, recipe_version, task_description,
                              "ScopeViolation", ", ".join(e.names), self.coder.model)
                 reason = normalize_error_reason("ScopeViolation", ", ".join(e.names))
@@ -1708,10 +1732,7 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                         "program short and skip commentary."
                     )
                 error_history.append(attempt_msg)
-                error_feedback = "\n".join(
-                    f"  Attempt {i + 1} — {_truncate_error_msg(m)}"
-                    for i, m in enumerate(error_history)
-                )
+                error_feedback = render_error_feedback(error_history)
                 record_error(recipe_id, recipe_version, task_description,
                              "CodeGenerationError", str(e), self.coder.model)
                 reason = normalize_error_reason("CodeGenerationError", str(e))
