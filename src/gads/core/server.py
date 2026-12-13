@@ -3644,7 +3644,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             f"{sorted(required_metrics)} are present — accepting the run, skipping replan.",
                             flush=True
                         )
-                    else:
+                    elif _rerun_ok:
                         print(f"  [CompletenessVerifier] ✅ Execution is analytically complete.", flush=True)
 
                 except Exception as cv_exc:
