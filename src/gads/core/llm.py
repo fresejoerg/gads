@@ -6,7 +6,7 @@ import json
 import re
 import hashlib
 import instructor
-from litellm import acompletion
+from litellm import acompletion as _litellm_acompletion
 from dotenv import load_dotenv
 from contextvars import ContextVar
 from gads.core.tracing import traceparent
@@ -119,6 +119,26 @@ async def await_local_model(reason: str = "") -> str:
 
 # Recoveries allowed per call site before an ejecting LM Studio counts as unavailable.
 MAX_LOCAL_MODEL_RECOVERIES = 3
+
+async def acompletion(*args, **kwargs):
+    """LiteLLM's acompletion, with `sdk_max_retries` mapped to the OpenAI SDK's own
+    `max_retries`. The indirection exists because instructor consumes `max_retries` for its
+    own validation retries, so the SDK's cannot be set through it by that name. LiteLLM's
+    default is 2 SDK retries (DEFAULT_MAX_RETRIES): a local call that timed out was sent three
+    times, while LM Studio kept generating each abandoned request (run 9e8a4c89: three complete
+    Synthesizer reports discarded, 32 min per call)."""
+    if "sdk_max_retries" in kwargs:
+        kwargs["max_retries"] = kwargs.pop("sdk_max_retries")
+    return await _litellm_acompletion(*args, **kwargs)
+
+
+def is_timeout(e: BaseException) -> bool:
+    """A request that ran out of time (not a bad answer)."""
+    for x in (e, getattr(e, "__cause__", None), getattr(e, "__context__", None)):
+        if x is not None and ("Timeout" in type(x).__name__ or "timed out" in str(x).lower()):
+            return True
+    return False
+
 
 # Configure instructor with LiteLLM async completion
 client = instructor.patch(create=acompletion, mode=instructor.Mode.JSON_SCHEMA)
@@ -282,6 +302,9 @@ def _prepare_llm_kwargs(model: str, messages: list, kwargs: dict):
     # Set a robust default timeout if none specified
     if "timeout" not in kwargs:
         kwargs["timeout"] = 60.0
+    # A caller may give a long local generation more time (the Synthesizer writes a whole
+    # report at ~6 tokens/s); only ever more than the local floor below, never less.
+    local_timeout = kwargs.pop("local_timeout", None)
 
     # LOCAL MODEL HARDENING:
     # 1. Increase repetition penalty to prevent infinite loops (like standard_deviation repetition).
@@ -298,7 +321,10 @@ def _prepare_llm_kwargs(model: str, messages: list, kwargs: dict):
         # finish_reason='length' → unparseable JSON → fatal in local mode.
         # Runaway rambling is bounded by repetition_penalty + the 600s timeout.
         kwargs["max_tokens"] = min(kwargs.get("max_tokens", 8192), 8192)
-        kwargs["timeout"] = 600.0  # 60s default kills local planning; 192s observed in prod
+        kwargs["timeout"] = max(600.0, float(local_timeout or 0))  # 60s default kills local planning
+        # Never resend a local request: LM Studio does not stop generating when the client
+        # disconnects, so a retry queues behind the abandoned generation and is slower still.
+        kwargs["sdk_max_retries"] = 0
 
     return meta
 
@@ -540,6 +566,11 @@ async def _get_structured_completion(model: str, response_model, messages: list,
             **kwargs
         )
     except Exception as e:
+        if model == "local_model" and is_timeout(e):
+            # Out of time is not a malformed answer: the manual extraction below would ask
+            # for the same long generation again and run out of time again.
+            print(f"  [LLM] {model} timed out after {kwargs.get('timeout')}s; not retrying.", flush=True)
+            raise
         print(f"  [LLM] Instructor parsing failed. Attempting robust manual extraction for {model}...", flush=True)
 
         # Partial JSON recovery: when max_tokens truncates mid-field, scan backwards for

@@ -25,7 +25,7 @@ from gads.agents.base import AgentResponse
 from gads.agents.router import DataScienceRouter, RouterInput, RouterOutput
 from gads.agents.plan_critique import PlanCritiqueAgent, PlanCritiqueInput, PlanCritiqueOutput
 from gads.agents.spec_drafter import SpecDrafterAgent, SpecDraftInput
-from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput
+from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput, SynthesizerOutput
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
 from gads.core import critique_ledger
 from gads.core import infeasibility
@@ -187,6 +187,13 @@ registry = KnowledgeRegistry("src/gads/knowledge/recipes")
 WORKSPACE_ROOT = config.WORKSPACE_ROOT  # GADS_WORKSPACE_ROOT (core/config.py)
 # Synthesizer task log: each step is labelled by its node id + this many chars of description.
 SYNTH_TASK_LABEL_CHARS = 200
+# A local Synthesizer writes ~4k tokens (narrative, takeaways, one note per step) at ~6
+# tokens/s on the home GPU: ~11 min, past the 600 s local floor (run 9e8a4c89). Its call
+# gets this much instead; cloud calls are unaffected.
+SYNTH_LOCAL_TIMEOUT_S = 1800.0
+# Opens the narrative of a run whose Synthesizer failed on every model: the report is
+# written without prose (the run is not halted). Not a terminal-state marker.
+SYNTHESIS_UNAVAILABLE_PREFIX = "[NO NARRATIVE]"
 
 # Stdout phrases that mean the task code gave up on the real data (defined in
 # core/stdout_clean.py so offline evaluators can import it without the app).
@@ -2348,6 +2355,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         workflow_attempt = 0
         critique_feedback = None
         final_synth = None
+        synthesis_failed = None   # set when no model could write the narrative
         redundant_plots = []
         task_ids = []
         workflow_succeeded = False
@@ -3700,7 +3708,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             context_artifacts=_synth_context,
                             existing_narrative=None,
                             existing_takeaways=None
-                        ))
+                        ), local_timeout=SYNTH_LOCAL_TIMEOUT_S)
                         final_synth = synth_res.content
                         span.end(output=final_synth.model_dump())
 
@@ -3729,7 +3737,32 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             session.commit()
                             synthesizer_model = next_model
                             continue
-                        else: raise e
+                        # Every model failed. The analysis is done and the report's structure
+                        # does not depend on the Synthesizer (sections come from the recipe
+                        # DAG), so write the report without its prose and say so, rather
+                        # than halting a finished run (9e8a4c89: all 6 steps done, no report).
+                        _why = f"{type(e).__name__}: {str(e)[:300]}"
+                        print(f"  [Synthesis] ⚠ No model could write the narrative ({_why}); "
+                              f"reporting without it.", flush=True)
+                        span.end(output={"error": _why})
+                        final_synth = SynthesizerOutput(
+                            narrative=(SYNTHESIS_UNAVAILABLE_PREFIX + " the model that writes the "
+                                       "narrative failed (" + _why[:200] + "). The step-by-step "
+                                       "results below come from the run itself and are complete."),
+                            key_takeaways=["No narrative: see the step-by-step results."],
+                        )
+                        synthesis_failed = _why
+                        synth_task.status = "failed"
+                        synth_task.error = _why
+                        synth_task.result_json = {
+                            "stdout": "Narrative unavailable.", "synthesis_unavailable": True,
+                            "narrative": final_synth.narrative, "takeaways": final_synth.key_takeaways,
+                            "artifact_insights": [], "section_notes": [],
+                            "model_used": synthesizer_model, "usage": usage_snapshot(synth_task.id),
+                        }
+                        session.add(synth_task)
+                        session.commit()
+                        break
 
             # Generate distilled markdown preview for Critique
             with Session(engine) as session:
@@ -3960,7 +3993,9 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             # ADVISORY agents are excluded: the CompletenessVerifier is designed so
             # its own crash never affects the workflow, so its failure is harness
             # noise, not a failure of the delegated work (first hit: run 7d07a611).
-            _advisory_agents = ("CompletenessVerifier",)
+            # Judgment/prose stages, not execution: their failure is not an execution failure
+            # (critique_policy 2). A failed Synthesizer is recorded as synthesis_failed below.
+            _advisory_agents = ("CompletenessVerifier", "Synthesizer")
             failed_count = len([
                 t for t in session.exec(
                     select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "failed")
@@ -4017,6 +4052,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 # approach_docs/045: present on every row from policy 1 on, so a row without
                 # it predates the escape hatch (such runs read as plain failures).
                 "infeasibility_policy": 1,
+                **({"synthesis_failed": synthesis_failed} if synthesis_failed else {}),
                 **({"infeasible": {k: run_infeasible.get(k) for k in ("code", "kind", "source")}}
                    if run_infeasible else {}),
                 "critique_approved": (critique.is_approved if critique is not None else None),
@@ -4086,7 +4122,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                         Task.assigned_to == "Planner")).one()
                     _fq = select(Task).where(
                         Task.project_id == project_id, _wf_scope, Task.status == "failed",
-                        Task.assigned_to != "CompletenessVerifier")
+                        Task.assigned_to.notin_(("CompletenessVerifier", "Synthesizer")))
                     if _last_plan is not None:
                         _fq = _fq.where(Task.created_at >= _last_plan)
                     _nfail = len(_ss.exec(_fq).all())
