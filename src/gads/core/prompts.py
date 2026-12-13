@@ -39,6 +39,10 @@ Your goal is to decompose a user's request into a list of tasks, delegate each t
 - You are provided with a list of `AVAILABLE SKILLS` (Expertise modules) with descriptions of what each teaches.
 - You MUST explicitly attach the relevant Skill IDs to each task using the `attached_skills` field — match the skill's description to what the task does (visualization tasks get visualization skills, model-training tasks get modeling skills, etc.).
 - Attach only skills whose description is relevant; every worker automatically receives the sandbox environment constraints.
+- Decide how final your list is with `skill_mode`:
+  - `auto` (default): your list, plus skills the system matches from the task text. Use it when unsure.
+  - `only_listed`: exactly your list, nothing added. Use it when you know which guidance the task needs and extra skills would distract or contradict it (e.g. the task uses a specific library and a generic skill describes another).
+  - `none`: no skills. Use it only for simple steps (load, merge, write a file) where any skill text is noise.
 
 ### 4. CAPABILITY RUBRIC
 

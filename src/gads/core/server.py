@@ -29,6 +29,7 @@ from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput, 
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
 from gads.core import critique_ledger
 from gads.core import targeted_rerun as _targeted_rerun
+from gads.core import skill_resolution as _skill_resolution
 from gads.core import infeasibility
 from gads.knowledge.figures import simplified_node as simplified_figure_node
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
@@ -2813,7 +2814,10 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         instruction_id=instruction_id,
                         description=step.description,
                         assigned_to=assigned_model,
-                        postcondition_json=step.postcondition,
+                        # skill_mode rides in the contract dict (no schema change); only
+                        # drafted plans set it, read by skill_resolution at execution.
+                        postcondition_json=({**(step.postcondition or {}), "skill_mode": step.skill_mode}
+                                            if step.skill_mode != "auto" else step.postcondition),
                         attached_skills=step.attached_skills,
                         status="pending"
                     )
@@ -2912,50 +2916,14 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                             desc = task_obj.description
                         else: break 
 
-                    # Lazy two-tier skill loading (index always; full body only when needed)
-                    # Planner-attached skills always get full body (curated, intentional).
-                    # Keyword-matched skills need >=2 trigger hits to load full body (avoids weak-match bloat).
-                    KEYWORD_HIT_THRESHOLD = 2
-                    # Three-state, matching RecipeTask.attached_skills: None = nobody
-                    # curated this task (discover freely); [] = declared skill-free, which
-                    # must suppress BOTH matchers — a node pinned to a specific library
-                    # gets actively wrong guidance from matchers that only see the
-                    # library-agnostic description (approach_docs/014); non-empty = curated.
-                    # Gated on plan_is_deterministic: only a RECIPE can declare a node
-                    # skill-free. `PlannerTask.attached_skills` defaults to [], so a
-                    # drafted-lane task the Planner left blank is indistinguishable from
-                    # a deliberate empty declaration — and that is exactly where the
-                    # discovery safety net matters most (weak model, no curation).
-                    curated = task_obj.attached_skills
-                    declared_skill_free = (
-                        plan_is_deterministic and isinstance(curated, list) and not curated
-                    )
-                    assigned_ids = set(curated or [])
-
-                    full_body_ids = set(assigned_ids)
-                    if not declared_skill_free:
-                        for skill, hits in registry.find_skills_scored(desc):
-                            if skill.id not in full_body_ids and hits >= KEYWORD_HIT_THRESHOLD:
-                                full_body_ids.add(skill.id)
-
-                        # Semantic discovery — only for uncurated tasks. Tasks with
-                        # recipe/Planner-attached skills keep byte-stable prompts (the
-                        # frozen benchmarks depend on that); tasks nobody curated get the
-                        # embedding matcher as a safety net beyond keyword triggers.
-                        if not assigned_ids:
-                            sem_matches = registry.find_skills_semantic(desc)
-                            for skill, score in sem_matches:
-                                if skill.id not in full_body_ids:
-                                    full_body_ids.add(skill.id)
-                                    print(f"    [SkillSemantics] attached '{skill.id}' (cos={score:.2f})", flush=True)
-                    else:
-                        print("    [Workflow] Node declared skill-free — discovery suppressed.", flush=True)
-
-                    # The sandbox core constraints are mandatory for every Coder call.
-                    # (The Coder is single-shot — it cannot request skills, so no index
-                    # of unloaded skills is included; only full bodies are useful to it.)
-                    full_body_ids.add("sandbox_environment")
-                    loaded_skills = [registry.skills[sid] for sid in full_body_ids if sid in registry.skills]
+                    # Which skills this step loads: core/skill_resolution.py (recipe node's list, or the
+                    # Planner's list and its skill_mode on drafted plans; keyword/semantic discovery;
+                    # sandbox_environment always). The Coder is single-shot and cannot ask for more.
+                    _skill_ids, _skill_mode_applied = _skill_resolution.resolve_task_skills(
+                        registry, desc, task_obj.attached_skills, plan_is_deterministic,
+                        (task_obj.postcondition_json or {}).get("skill_mode", "auto"),
+                        log=lambda m: print(m, flush=True))
+                    loaded_skills = [registry.skills[sid] for sid in _skill_ids]
 
                     skills_ctx = None
                     if loaded_skills:

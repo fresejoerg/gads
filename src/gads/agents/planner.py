@@ -1,8 +1,9 @@
 import json
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Literal, Optional
 from pydantic import BaseModel, Field
 from gads.agents.base import BaseAgent
 from gads.core.prompts import prompt_registry
+from gads.core.knowledge import KnowledgeRegistry
 
 
 def _format_file_profile(f: "FileMetadata") -> str:
@@ -89,6 +90,13 @@ class PlannerTask(BaseModel):
         default=[],
         description="List of Skill IDs to attach to this task for the worker agent's guidance."
     )
+    skill_mode: Literal["auto", "only_listed", "none"] = Field(
+        default="auto",
+        description=("How final attached_skills is. 'auto': your list plus skills the system "
+                     "matches from the task text. 'only_listed': exactly your list, nothing "
+                     "added. 'none': no skills at all (a simple step, or one the available "
+                     "skills would mislead). The sandbox constraints are always included.")
+    )
 
 class FileMetadata(BaseModel):
     name: str
@@ -148,7 +156,9 @@ class DataSciencePlanner(BaseAgent[PlannerInput, PlannerOutput]):
                 
                 # Check match against objective or recipe
                 match = False
-                if any(t.lower() in objective_lower for t in triggers):
+                # Whole-word match, like the skill matcher (knowledge._trigger_hits): a
+                # bare substring test let the trigger "shap" match "shape".
+                if KnowledgeRegistry._trigger_hits(triggers, objective_lower) > 0:
                     match = True
                 elif skill_id in objective_lower:
                     match = True
