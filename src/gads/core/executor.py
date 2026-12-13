@@ -845,6 +845,49 @@ def _repair_stray_indent(code: str) -> str:
     return code
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_ARROW = re.compile(r"^-+>\s*\d+\s?(.*)$")
+FAILING_LINE_CHARS = 200
+
+
+def failing_lines(traceback_parts) -> List[str]:
+    """The line(s) of the step's OWN code where it failed, from an IPython traceback (list of
+    ANSI-coloured strings). Frames in the cell are "Cell In[n], line k"; library frames start
+    with "File" and are skipped. Returns the outermost cell line (the call site) and, when the
+    error surfaced deeper in a function the step defined, the innermost one too. A syntax error
+    has no arrow: its source line follows the "Cell In" header. Without these the retry was
+    told only "ValueError: ..." and had to guess which of ~90 lines raised it (run 2c1be036)."""
+    if not isinstance(traceback_parts, list):
+        return []
+    found: List[str] = []
+    for part in traceback_parts:
+        text = _ANSI.sub("", str(part))
+        lines = text.splitlines()
+        if not lines or not lines[0].strip().startswith("Cell In["):
+            continue
+        hit = None
+        for ln in lines[1:]:
+            m = _ARROW.match(ln.strip())
+            if m:
+                hit = m.group(1)
+        if hit is None and len(lines) > 1 and "Error" in text:   # SyntaxError / IndentationError
+            hit = lines[1]
+        if hit and hit.strip():
+            found.append(hit.strip()[:FAILING_LINE_CHARS])
+    if len(found) > 2:
+        found = [found[0], found[-1]]
+    return found if len(found) < 2 or found[0] != found[1] else found[:1]
+
+
+def _failing_line_note(error: Dict[str, Any]) -> str:
+    lines = failing_lines((error or {}).get("traceback"))
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return f"\n    FAILING LINE: {lines[0]}"
+    return f"\n    FAILING LINE: {lines[0]}\n    (raised inside it at: {lines[1]})"
+
+
 def _truncate_error_msg(msg, limit=1200):
     """Cap one attempt's error text before it is fed back to the Coder.
 
@@ -1535,7 +1578,11 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                         self._capture_attempt("exec_error", coder_res.content.code, current_code,
                                               f"{ename}: {evalue}", task_id, task_description, recipe_id)
 
-                    attempt_msg = f"{ename}: {evalue}"
+                    # The message is shortened first so that the failing line and the fix
+                    # below survive the 1200-char cap on the whole entry (_truncate_error_msg
+                    # drops the middle).
+                    attempt_msg = (f"{ename}: {_truncate_error_msg(evalue, 550)}"
+                                   + _failing_line_note(exec_result.error))
                     # A curated remedy (error_ledger._REMEDIES) helps this run's retry too, not
                     # only future runs' first-attempt prior (run 2c1be036, tick labels).
                     if (_fix := remedy_for(ename, evalue)):
