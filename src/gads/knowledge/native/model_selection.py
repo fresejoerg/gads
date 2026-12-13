@@ -1032,8 +1032,8 @@ def gads_evaluate_holdout(model, X_train, y_train, X_test, y_test, task_kind=Non
 
 
 def gads_feature_importance(model, X_test, y_test, n_repeats=5, seed=42, top_k=20,
-                            use_shap=False, write_path="feature_importance.csv"):
-    """Permutation importance on HELD-OUT data.
+                            use_shap=False, shap_rows=200, write_path="feature_importance.csv"):
+    """Permutation importance on HELD-OUT data, optionally with SHAP next to it.
 
     Two invariants, both of which hand-written code gets wrong routinely:
     (1) importance is measured on the holdout, not on training data — training importance
@@ -1042,8 +1042,22 @@ def gads_feature_importance(model, X_test, y_test, n_repeats=5, seed=42, top_k=2
         which is a known-wrong default rather than a matter of taste. Impurity values are
         reported alongside for comparison but never as the headline.
 
+    use_shap=True adds SHAP on a seeded sample of at most `shap_rows` held-out rows:
+    shap.TreeExplainer when the model is a tree model it supports, otherwise a
+    model-agnostic permutation explainer over a 50-row background (on predict_proba for a
+    classifier, the positive class for a binary one; predict for a regressor). The two
+    answer different questions: permutation = how much the HELD-OUT SCORE drops without the
+    feature; mean |SHAP| = how much the feature moves individual PREDICTIONS. The table
+    stays ranked by permutation; `mean_abs_shap` is a column next to it and
+    `shap_rank_agreement` (Spearman) says how far the two rankings agree. SHAP failing
+    never fails the call: `shap_available` is False and `shap_error` says why.
+
     Returns dict: {importance_table, top_features, n_features_reported, method,
-                   shap_available}
+                   shap_available, shap_method ("tree"|"permutation"|None), shap_values
+                   (ndarray rows x features [x classes]), shap_sample (the explained rows,
+                   for shap.summary_plot(shap_values, shap_sample)), shap_importance
+                   (feature, mean_abs_shap), shap_top_features, shap_rank_agreement,
+                   shap_error}
     """
     import numpy as np
     import pandas as pd
@@ -1099,12 +1113,6 @@ def gads_feature_importance(model, X_test, y_test, n_repeats=5, seed=42, top_k=2
     n_report = int(min(top_k, len(table)))
     top = table.head(n_report)
 
-    try:
-        table.to_csv(write_path, index=False)
-        print(f"[gads_feature_importance] Wrote {write_path}")
-    except Exception as e:
-        print(f"[gads_feature_importance] Could not write {write_path}: {e}")
-
     print(f"[gads_feature_importance] Top {min(10, n_report)} features:")
     for _, row in top.head(10).iterrows():
         print(f"    {int(row['rank']):>2d}. {row['feature']:<32s} "
@@ -1115,26 +1123,113 @@ def gads_feature_importance(model, X_test, y_test, n_repeats=5, seed=42, top_k=2
         print(f"[gads_feature_importance] {n_useless} feature(s) had zero or negative "
               "importance — permuting them did not hurt the model")
 
-    shap_available = False
+    shap_available, shap_method, shap_values, shap_sample = False, None, None, None
+    shap_importance, shap_top, shap_agree, shap_error = None, [], None, None
     if use_shap:
         try:
             import shap
-            expl = shap.TreeExplainer(model)
-            sv = expl.shap_values(X.head(min(500, len(X))))
-            shap_available = True
-            print(f"[gads_feature_importance] SHAP values computed on "
-                  f"{min(500, len(X))} rows")
+            n_rows = int(min(max(int(shap_rows), 1), len(X)))
+            pos = np.sort(np.random.default_rng(seed).choice(len(X), n_rows, replace=False))
+            Xs = X.iloc[pos]
+            vals = None
+            try:
+                ex = shap.TreeExplainer(model)(Xs, check_additivity=False)
+                vals, shap_method = np.asarray(ex.values, dtype=float), "tree"
+            except Exception as tree_err:
+                # Not a tree model shap supports (pipelines, linear models, SVMs, ...):
+                # explain the prediction function itself. shap's masker does arithmetic on
+                # the rows, so non-numeric columns are explained as integer codes and turned
+                # back into their values (and every column into its dtype) before each
+                # prediction, so a pipeline sees the frame it was fitted on.
+                dtypes = X.dtypes.to_dict()
+                cols = list(X.columns)
+                cats = {}
+                Xc = X.copy()
+                for c in cols:
+                    if (not pd.api.types.is_numeric_dtype(X[c])
+                            or pd.api.types.is_bool_dtype(X[c])):
+                        cat = pd.Categorical(X[c])
+                        cats[c] = list(cat.categories)
+                        Xc[c] = cat.codes
+                Xc = Xc.astype(float)
+
+                def _frame(a):
+                    df = pd.DataFrame(np.asarray(a, dtype=float), columns=cols)
+                    for c, levels in cats.items():
+                        df[c] = [levels[int(k)] if k >= 0 else np.nan
+                                 for k in np.rint(df[c].to_numpy())]
+                    return df.astype(dtypes)
+
+                classes = getattr(model, "classes_", None)
+                if hasattr(model, "predict_proba") and classes is not None:
+                    if len(classes) == 2:
+                        def f(a):
+                            return model.predict_proba(_frame(a))[:, 1]
+                    else:
+                        def f(a):
+                            return model.predict_proba(_frame(a))
+                else:
+                    def f(a):
+                        return np.asarray(model.predict(_frame(a)), dtype=float)
+                bg = Xc.iloc[np.random.default_rng(seed + 1).choice(
+                    len(Xc), min(50, len(Xc)), replace=False)]
+                # Each explained row costs ~max_evals x 50 background predictions: at most
+                # 100 rows, fewer when there are many features (~2M predictions in all).
+                max_evals = max(2 * len(feat_names) + 1, 100)
+                pos = pos[:max(20, min(100, int(2_000_000 // (max_evals * 50))))]
+                Xs = X.iloc[pos]
+                expl = shap.PermutationExplainer(f, shap.maskers.Independent(bg, max_samples=50),
+                                                 seed=seed)
+                ex = expl(Xc.iloc[pos], max_evals=max_evals, silent=True)
+                vals, shap_method = np.asarray(ex.values, dtype=float), "permutation"
+                print(f"[gads_feature_importance] TreeExplainer not applicable "
+                      f"({type(tree_err).__name__}); using the model-agnostic explainer")
+            if vals.ndim < 2 or vals.shape[1] != len(feat_names):
+                raise ValueError(f"SHAP values have shape {vals.shape}, expected "
+                                 f"{len(feat_names)} feature columns")
+            mean_abs = np.abs(vals).mean(axis=0)
+            if mean_abs.ndim > 1:            # one column per class: average over classes
+                mean_abs = mean_abs.mean(axis=1)
+            by_feat = dict(zip(feat_names, mean_abs))
+            table["mean_abs_shap"] = [float(by_feat[f]) for f in table["feature"]]
+            shap_importance = (table[["feature", "mean_abs_shap"]]
+                               .sort_values("mean_abs_shap", ascending=False)
+                               .reset_index(drop=True))
+            shap_top = shap_importance["feature"].head(n_report).tolist()
+            if len(table) >= 3:
+                shap_agree = float(table["importance_mean"].rank()
+                                   .corr(table["mean_abs_shap"].rank()))
+            shap_values, shap_sample, shap_available = vals, Xs, True
+            print(f"[gads_feature_importance] SHAP ({shap_method}) on {len(Xs)} held-out "
+                  f"rows; top by mean |SHAP|: {', '.join(shap_top[:5])}")
+            if shap_agree is not None:
+                print(f"[gads_feature_importance] Rank agreement permutation vs SHAP "
+                      f"(Spearman): {shap_agree:.2f}"
+                      + ("  — they disagree: permutation measures the score, SHAP the "
+                         "predictions; correlated features split SHAP credit and hide "
+                         "from permutation" if shap_agree < 0.5 else ""))
         except Exception as e:
-            print(f"[gads_feature_importance] SHAP unavailable ({type(e).__name__}: "
-                  f"{str(e)[:80]}); permutation importance stands on its own")
+            shap_error = f"{type(e).__name__}: {str(e)[:160]}"
+            print(f"[gads_feature_importance] SHAP unavailable ({shap_error}); "
+                  "permutation importance stands on its own")
+
+    try:
+        table.to_csv(write_path, index=False)
+        print(f"[gads_feature_importance] Wrote {write_path}")
+    except Exception as e:
+        print(f"[gads_feature_importance] Could not write {write_path}: {e}")
 
     emit = globals().get("gads_emit_insight")
     if callable(emit):
         try:
             names = ", ".join(top.head(5)["feature"].tolist())
+            detail = f"{n_report} features ranked; {n_useless} at or below zero importance."
+            if shap_available:
+                detail += (f" SHAP ({shap_method}) top: {', '.join(shap_top[:5])}"
+                           + (f"; rank agreement with permutation {shap_agree:.2f}."
+                              if shap_agree is not None else "."))
             emit("feature_importance",
-                 f"Top held-out permutation-importance features: {names}.",
-                 f"{n_report} features ranked; {n_useless} at or below zero importance.")
+                 f"Top held-out permutation-importance features: {names}.", detail)
         except Exception:
             pass
 
@@ -1144,7 +1239,10 @@ def gads_feature_importance(model, X_test, y_test, n_repeats=5, seed=42, top_k=2
     return {"importance_table": table, "importance": table,
             "top_features": top["feature"].tolist(),
             "n_features_reported": n_report, "method": "permutation_holdout",
-            "shap_available": shap_available}
+            "shap_available": shap_available, "shap_method": shap_method,
+            "shap_values": shap_values, "shap_sample": shap_sample,
+            "shap_importance": shap_importance, "shap_top_features": shap_top,
+            "shap_rank_agreement": shap_agree, "shap_error": shap_error}
 
 
 def gads_audit_model_choice(chosen, dataset_facts, bakeoff_table=None, tuning_result=None,

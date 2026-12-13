@@ -24,6 +24,7 @@ The IPython kernel sandbox has a **fixed set of pre-installed packages**. You CA
 - `pickle` — **BLOCKED by security policy**. Serialize with `joblib` instead: `joblib.dump(obj, 'file.joblib')` / `joblib.load('file.joblib')`.
 - `imbalanced-learn` / `imblearn` — use `class_weight='balanced'` in sklearn models instead. Never `from imblearn.over_sampling import SMOTE`.
 - `spacy`, `transformers` (huggingface), `gensim`, `langchain`, `catboost`
+- `lime`, `interpret`, `eli5`, `dalex`, `alibi` — explain models with `shap` (skill `model_explainability`, native `gads_feature_importance(..., use_shap=True)`).
 - `vaderSentiment` standalone — use `nltk.sentiment.vader` instead.
 
 ## Rules
