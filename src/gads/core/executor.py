@@ -1059,6 +1059,7 @@ del __gads_fp
         model_required: bool = False,
         max_attempts: int = 10,
         scope_forbidden: Optional[Dict[str, str]] = None,
+        prior_feedback: Optional[str] = None,
     ) -> Tuple[ExecutionResult, str]:
         """
         Runs the full loop with State Introspection. 
@@ -1121,6 +1122,10 @@ del __gads_fp
         error_feedback = None
         previous_code = ""
         error_history = []           # one human-readable error string per failed attempt
+        if prior_feedback:
+            # Targeted rerun: why the previous workflow attempt's result was not enough.
+            error_history.append(f"(previous workflow attempt) {prior_feedback}")
+            error_feedback = f"  Attempt 1 — {_truncate_error_msg(error_history[0])}"
         error_reason_counts = {}     # normalized reason -> count (a reason seen twice => stop)
         last_bad_text = ""           # last unparseable generation, for the failure payload
 
@@ -1761,6 +1766,22 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
         if err:
             return (f"`{var}` has the wrong shape: {err}. Expected "
                     f"{_figs.FIGURE_KINDS[kind]['shape']}.")
+        # Coverage (recipe `figure.covers`, a kernel expression listing the expected keys):
+        # a well-formed summary of 9 of 15 columns passed as complete (run 2c1be036).
+        if figure.get("covers"):
+            try:
+                cprobe = await asyncio.wait_for(self.sandbox.execute(
+                    _figs.probe_code(figure["covers"]), project_id=project_id,
+                    session_id=session_id, timeout=30.0), timeout=client_wait(30.0))
+                cfound, expected = _figs.parse_probe(cprobe.stdout)
+            except Exception as e:  # noqa: BLE001 - fail-open: coverage is an extra check
+                print(f"    [Executor] Warning: coverage probe failed ({e}); not checked.", flush=True)
+                cfound, expected = False, None
+            if not isinstance(expected, list):
+                print(f"    [Executor] Warning: coverage `{figure['covers']}` did not evaluate to a "
+                      f"list; not checked.", flush=True)
+            elif cerr := _figs.coverage_error(value, expected):
+                return f"`{var}` is incomplete: {cerr}"
         exec_result.figure = {"kind": kind, "data_var": var, "data": norm}
         return None
 

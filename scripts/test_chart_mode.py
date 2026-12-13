@@ -310,6 +310,47 @@ html = env.get_template("dashboard.html.j2").render(
 check("dashboard renders the table", 'class="figure-table"' in html and "<td>35</td>" in html)
 check("dashboard escapes labels", "<b>yes</b>" not in html and "&lt;b&gt;yes&lt;/b&gt;" in html)
 
+print("coverage (figure.covers) and _skipped (run 2c1be036: 9 of 15 columns passed)")
+dist = {"age": {"n": 10, "missing": 0, "quantiles": {"min": 1, "p25": 2, "p50": 3, "p75": 4, "max": 5}},
+        "sex": {"n": 10, "missing": 0, "top_values": {"M": 6, "F": 4}}}
+cols = ["age", "sex", "id", "class"]
+err = figures.coverage_error(dist, cols)
+check("missing columns are named", err and "`id`" in err and "`class`" in err and "2 of 4" in err, err)
+d2 = {**dist, "class": dist["sex"], "_skipped": {"id": "identifier"}}
+check("a column listed in _skipped counts as covered", figures.coverage_error(d2, cols) is None,
+      figures.coverage_error(d2, cols))
+check("no expected list -> not checked", figures.coverage_error(dist, None) is None)
+norm, verr = figures.validate("distribution", d2)
+check("_skipped survives validation", verr is None and norm.get("_skipped") == {"id": "identifier"}, (verr, norm))
+tbl = figures.to_table("distribution", norm)
+check("_skipped is a note, not a row", all(r[0] != "_skipped" for r in tbl["rows"])
+      and any("id (identifier)" in n for n in tbl["notes"]), tbl)
+check("to_text works with _skipped", "not summarised" in figures.to_text("distribution", norm))
+_, verr = figures.validate("distribution", {"_skipped": {"a": "b"}})
+check("only _skipped is refused", bool(verr), verr)
+big = {f"c{i}": dist["age"] for i in range(figures.MAX_DISTRIBUTION_VARS)}
+check("a full table is accepted", figures.coverage_error(big, [f"c{i}" for i in range(80)]) is None)
+sn = figures.simplified_node({"id": "u", "intent": "plot", "produces": ["univariate_figures"],
+                              "postconditions": ["n_univariate_figures > 0"],
+                              "figure": {"kind": "distribution", "data": "univariate_summary", "covers": "list(df.columns)"}})
+check("simplified node drops figure postconditions", sn["postconditions"] == [], sn.get("postconditions"))
+check("simplified intent says every entry is checked", "Account for EVERY entry" in sn["intent"])
+
+print("covers expression evaluates in the probe")
+ns = {}
+run_program("import pandas as pd\ndf = pd.DataFrame({'a': [1], 'b c': [2]})\n"
+            "tables = {'x.csv': df, 'y.csv': pd.DataFrame({'k': [1]})}", ns)
+out, _ = run_program(figures.probe_code("list(df.columns)"), ns)
+check("descriptive covers", figures.parse_probe(out) == (True, ["a", "b c"]), out)
+out, _ = run_program(figures.probe_code('[f"{_t}: {_c}" for _t, _d in tables.items() for _c in _d.columns]'), ns)
+check("relational covers", figures.parse_probe(out) == (True, ["x.csv: a", "x.csv: b c", "y.csv: k"]), out)
+
+print("number formatting (run 2c1be036: '1.176e+05' next to '12,285')")
+for x, want in ((117810.0, "117,810"), (117810.5, "117,810"), (1234.56, "1,235"), (37.5, "37.5"),
+                (0.5, "0.5"), (0.12345, "0.1235"), (1.5e-5, "1.500e-05"), (12285, "12,285"),
+                (3.0, "3"), (2.5e16, "2.500e+16")):
+    check(f"_fmt({x!r}) == {want!r}", figures._fmt(x) == want, figures._fmt(x))
+
 print()
 if failures:
     print(f"{len(failures)} FAILED: {failures}")

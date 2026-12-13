@@ -28,6 +28,7 @@ from gads.agents.spec_drafter import SpecDrafterAgent, SpecDraftInput
 from gads.agents.workers.synthesizer import SynthesizerAgent, SynthesizerInput, SynthesizerOutput
 from gads.agents.workers.critique import CritiqueAgent, CritiqueInput
 from gads.core import critique_ledger
+from gads.core import targeted_rerun as _targeted_rerun
 from gads.core import infeasibility
 from gads.knowledge.figures import simplified_node as simplified_figure_node
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
@@ -2356,6 +2357,10 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
         MAX_WORKFLOW_ATTEMPTS = 3
         workflow_attempt = 0
         critique_feedback = None
+        # Targeted rerun (core/targeted_rerun.py): set by a completeness gap on a recipe plan,
+        # read by the resume path of the attempt it names.
+        rerun_plan: Dict[str, Any] = {}
+        compiled_dag: Dict[str, Dict[str, Any]] = {}
         final_synth = None
         synthesis_failed = None   # set when no model could write the narrative
         redundant_plots = []
@@ -2410,6 +2415,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         "\n\n[RECIPE INVARIANTS — these rules are MANDATORY for every step:\n"
                         + inv_lines + "\n]"
                     )
+                compiled_dag = {}
                 for idx, node in enumerate(knowledge_report.recommended_dag_nodes):
                     tier = node.get("worker_tier", "T2")
                     model_id = resolve_stage_model("Coder", (
@@ -2427,6 +2433,7 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                         except ValueError as _fe:
                             print(f"  [RecipeCompiler] '{node.get('id')}': {_fe}; drawing as usual.", flush=True)
 
+                    compiled_dag.update(_targeted_rerun.dag_view([node]))
                     postcondition: Dict[str, Any] = {"output_type": "value"}
                     if node.get("required_metrics"):
                         postcondition["required_metrics"] = node["required_metrics"]
@@ -2445,8 +2452,8 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                     if node.get("model_required"):
                         postcondition["model_required"] = True
                     if node.get("chart_mode") == "simplified":
-                        postcondition["figure"] = {"kind": node["figure"]["kind"],
-                                                   "data": node["figure"]["data"]}
+                        postcondition["figure"] = {k: node["figure"][k] for k in ("kind", "data", "covers")
+                                                   if node["figure"].get(k)}
 
                     recipe_sections.append({
                         "id": node.get("id"),
@@ -3010,7 +3017,16 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                     # reuse the prior result. This turns a single failed step from a full
                     # upstream-DAG re-run into a re-run of just the failed node + downstream.
                     # Conservative: only skips when the outputs are VERIFIABLY present.
-                    if plan_is_deterministic and workflow_attempt > 1 and isinstance(namespace_summary, dict):
+                    _rerun_feedback = None
+                    if rerun_plan.get("attempt") == workflow_attempt:
+                        with Session(engine) as _rs:
+                            _cur = _rs.get(Task, task_id)
+                            _nid = ((_cur.postcondition_json or {}).get("recipe_node_id") if _cur else None)
+                        if _nid in rerun_plan["nodes"]:
+                            _rerun_feedback = rerun_plan["feedback"].get(_nid)
+                            print(f"  [Resume] ↻ Rerunning '{_nid}' (targeted rerun after a completeness gap).", flush=True)
+                    if (plan_is_deterministic and workflow_attempt > 1 and isinstance(namespace_summary, dict)
+                            and _rerun_feedback is None):
                         with Session(engine) as _rs:
                             _cur = _rs.get(Task, task_id)
                             _req_vars = (_cur.postcondition_json or {}).get("required_variables", []) if _cur else []
@@ -3116,6 +3132,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                             fallback_native=_fb_native,
                             fallback_call=_fb_call,
                             fallback_mode=_fb_mode,
+                            prior_feedback=_rerun_feedback,
                             run_mode=get_run_mode(),
                             model_required=_model_required,
                             scope_forbidden=_scope_forbidden,
@@ -3582,7 +3599,33 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
 
                     # Guard: only replan if there are concrete named gaps AND the run's
                     # required metrics are not already all present.
-                    if not cv_out.is_complete and cv_out.missing_analyses and not metrics_satisfied:
+                    _rerun_ok = True
+                    if (not cv_out.is_complete and cv_out.missing_analyses and not metrics_satisfied
+                            and plan_is_deterministic and compiled_dag):
+                        # Resume would skip every node again (outputs live in the kernel), so
+                        # name the deficient ones; none identified -> no replan (no-op).
+                        _failed_pc: Dict[str, List[str]] = {}
+                        try:
+                            _pc = await asyncio.wait_for(executor.sandbox.execute(
+                                _targeted_rerun.postcondition_probe_code(compiled_dag),
+                                project_id=project_id, session_id=str(project_id), timeout=30.0),
+                                timeout=client_wait(30.0))
+                            _failed_pc = _targeted_rerun.parse_postcondition_probe(_pc.stdout)
+                        except Exception as _pce:  # noqa: BLE001 - gap text still counts
+                            print(f"  [CompletenessVerifier] postcondition probe failed: {_pce}", flush=True)
+                        _nodes, _fb = _targeted_rerun.select_rerun_nodes(
+                            compiled_dag, _failed_pc,
+                            "; ".join(cv_out.missing_analyses) + "\n" + (cv_out.verdict or ""))
+                        if _nodes:
+                            rerun_plan = {"attempt": workflow_attempt + 1, "nodes": _nodes, "feedback": _fb}
+                            print(f"  [CompletenessVerifier] Targeted rerun next attempt: "
+                                  f"{sorted(_nodes)} (failed postconditions: {_failed_pc or 'none'})", flush=True)
+                        else:
+                            _rerun_ok = False
+                            print("  [CompletenessVerifier] Gaps flagged, but no recipe step can be tied "
+                                  "to them; a replan would rerun nothing. Proceeding to synthesis.", flush=True)
+                    if (not cv_out.is_complete and cv_out.missing_analyses and not metrics_satisfied
+                            and _rerun_ok):
                         missing_str = "; ".join(cv_out.missing_analyses)
                         critique_feedback = (
                             f"COMPLETENESS GAPS (attempt {workflow_attempt}):\n{missing_str}\n\n"

@@ -1,6 +1,6 @@
 ---
 id: tabular_eda.relational.standard
-version: 1.3.0
+version: 1.3.1
 schema_version: 1
 author: gads-core
 
@@ -139,12 +139,16 @@ dag:
     required_metrics: [n_univariate_figures, n_tables_plotted]
     attached_skills: [tabular_visualization, visualization_best_practices]
     # Simplified chart mode (approach_docs/046): the numbers each histogram/bar chart shows.
-    figure: {kind: distribution, data: univariate_summary}
+    figure:
+      kind: distribution
+      data: univariate_summary
+      covers: '[f"{_t}: {_c}" for _t, _d in tables.items() for _c in _d.columns]'
     simplified_intent: >
       Summarise the distribution of each TABLE's columns, keyed "<file name>: <column>":
       quantiles for numeric columns, the most frequent RAW labels with their counts for
-      categorical ones (so inconsistent labels stay visible). Skip key and constant columns.
-      Cover every table in `tables`.
+      categorical ones (so inconsistent labels stay visible). Key and constant columns may be
+      left out, but list each in `univariate_summary['_skipped']` with the reason. Cover every
+      table in `tables`.
     report:
       title: Distributions per table
     postconditions:

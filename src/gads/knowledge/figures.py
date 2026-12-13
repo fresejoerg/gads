@@ -21,7 +21,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 FIGURE_PREFIX = "GADS_FIGURE_JSON:"
 MAX_RANKING_ROWS = 30
-MAX_DISTRIBUTION_VARS = 40
+MAX_DISTRIBUTION_VARS = 60
+SKIPPED_KEY = "_skipped"   # {name: reason}: keys deliberately left out (checked by `covers`)
 MAX_LABELS = 20
 _QKEYS = ("min", "p25", "p50", "p75", "max")
 
@@ -35,14 +36,23 @@ def _num(x: Any) -> Optional[float]:
 
 
 def _fmt(x: Any) -> str:
+    """Readable numbers: thousands separators, never scientific notation for ordinary
+    magnitudes (a column read "12,285 | 1.176e+05 | 237,642" in run 2c1be036)."""
     if isinstance(x, bool) or x is None:
         return "" if x is None else str(x)
     if isinstance(x, int):
         return f"{x:,}"
     if isinstance(x, float):
-        if x.is_integer() and abs(x) < 1e15:
+        a = abs(x)
+        if x.is_integer() and a < 1e15:
             return f"{int(x):,}"
-        return f"{x:,.4g}" if abs(x) >= 1e-3 or x == 0 else f"{x:.3e}"
+        if a >= 1e15 or (0 < a < 1e-4):
+            return f"{x:.3e}"
+        if a >= 1000:
+            return f"{x:,.0f}"
+        if a >= 1:
+            return f"{x:.4g}"
+        return f"{x:.4f}".rstrip("0").rstrip(".")
     return str(x)
 
 
@@ -132,6 +142,12 @@ def _rank_table(d: List[Dict[str, Any]]) -> Dict[str, Any]:
 def _dist_validate(d: Any) -> Tuple[Any, Optional[str]]:
     if not isinstance(d, dict) or not d:
         return None, "expected a non-empty dict {column: {n, missing, quantiles | top_values}}"
+    d = dict(d)
+    skipped = d.pop(SKIPPED_KEY, None) or {}
+    if not isinstance(skipped, dict):
+        return None, f"'{SKIPPED_KEY}' must be a dict {{column: reason}}"
+    if not d:
+        return None, "no column summarised"
     out = {}
     for col, s in list(d.items())[:MAX_DISTRIBUTION_VARS]:
         if not isinstance(s, dict):
@@ -152,6 +168,8 @@ def _dist_validate(d: Any) -> Tuple[Any, Optional[str]]:
         if "quantiles" not in e and "top_values" not in e:
             return None, f"{col!r} needs 'quantiles' (numeric) or 'top_values' (categorical)"
         out[str(col)] = e
+    if skipped:
+        out[SKIPPED_KEY] = {str(k): str(v)[:120] for k, v in skipped.items()}
     return out, None
 
 
@@ -159,12 +177,17 @@ def _dist_table(d: Dict[str, Any]) -> Dict[str, Any]:
     headers = ["column", "n", "missing", "min", "25%", "median", "75%", "max", "most frequent"]
     rows = []
     for col, e in d.items():
+        if col == SKIPPED_KEY:
+            continue
         q = e.get("quantiles") or {}
         tv = e.get("top_values") or {}
         top = ", ".join(f"{k} ({v:,})" for k, v in list(tv.items())[:4])
         rows.append([col, _fmt(e["n"]), _fmt(e["missing"])]
                     + [_fmt(q.get(k)) if q else "" for k in _QKEYS] + [top])
-    return {"headers": headers, "rows": rows, "notes": []}
+    skipped = d.get(SKIPPED_KEY) or {}
+    notes = ([f"not summarised: " + "; ".join(f"{k} ({v})" for k, v in skipped.items())]
+             if skipped else [])
+    return {"headers": headers, "rows": rows, "notes": notes}
 
 
 FIGURE_KINDS: Dict[str, Dict[str, Any]] = {
@@ -183,7 +206,8 @@ FIGURE_KINDS: Dict[str, Dict[str, Any]] = {
         "shape": ("a dict {<column>: {'n': <int>, 'missing': <int>, and either 'quantiles': "
                   "{'min','p25','p50','p75','max'} (numeric columns) or 'top_values': "
                   "{<label>: <count>} (categorical, at most 8)}}, "
-                  f"at most {MAX_DISTRIBUTION_VARS} columns"),
+                  f"at most {MAX_DISTRIBUTION_VARS} columns; columns you deliberately leave out go in "
+                  f"'{SKIPPED_KEY}': {{<column>: <reason>}}"),
         "validate": _dist_validate, "to_table": _dist_table,
     },
 }
@@ -194,6 +218,31 @@ def validate(kind: str, data: Any) -> Tuple[Any, Optional[str]]:
     if spec is None:
         return None, f"unknown figure kind {kind!r}"
     return spec["validate"](data)
+
+
+def _keys_of(data: Any) -> List[str]:
+    if isinstance(data, dict):
+        return [str(k) for k in data if k != SKIPPED_KEY]
+    if isinstance(data, list):
+        return [str(e.get("name")) for e in data if isinstance(e, dict)]
+    return []
+
+
+def coverage_error(data: Any, expected: Any) -> Optional[str]:
+    """The step must account for every expected key (a recipe's `figure.covers`): each is
+    either in the data or listed in `_skipped` with a reason. Returns the error for the
+    Coder, or None. Fail-open on an unusable `expected`. When more keys are expected than a
+    table may hold, a full table is accepted."""
+    if not isinstance(expected, list) or not expected:
+        return None
+    have = set(_keys_of(data))
+    skipped = set((data.get(SKIPPED_KEY) or {}).keys()) if isinstance(data, dict) else set()
+    missing = [str(k) for k in expected if str(k) not in have | skipped]
+    if not missing or len(have) >= MAX_DISTRIBUTION_VARS:
+        return None
+    shown = ", ".join(f"`{m}`" for m in missing[:20]) + (" …" if len(missing) > 20 else "")
+    return (f"{len(missing)} of {len(expected)} expected entries are missing: {shown}. Add each, "
+            f"or list it in '{SKIPPED_KEY}' as {{name: reason}} if you leave it out on purpose.")
 
 
 def to_table(kind: str, data: Any) -> Optional[Dict[str, Any]]:
@@ -236,13 +285,17 @@ def simplified_node(node: Dict[str, Any]) -> Dict[str, Any]:
         f"plotting library. Bind `{var}` as {shape}. GADS renders it in the report. Then call "
         f"gads_emit_insight('{var}', '<one plain-language sentence on what these numbers show>'). "
         f"This step's deliverable is the variable `{var}` in the kernel, not a file: recipe rules "
-        f"about saving figures or writing files do not apply to it.")
+        f"about saving figures or writing files do not apply to it."
+        + (f" Account for EVERY entry: GADS checks `{var}` against the full list and refuses a "
+           f"step that silently leaves some out." if fig.get("covers") else ""))
     out = dict(node)
     out["intent"] = intent
     out["produces"] = list(fig.get("produces") or [var])
     if var not in out["produces"]:
         out["produces"].insert(0, var)
     out["required_metrics"] = list(fig.get("required_metrics") or [])
+    # The recipe's postconditions test the figure outputs this mode drops.
+    out["postconditions"] = list(fig.get("postconditions") or [])
     out["attached_skills"] = []          # declared skill-free: no visualization guidance
     out["chart_mode"] = "simplified"
     return out
