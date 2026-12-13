@@ -231,12 +231,13 @@ class IsolatedHttpBackend(LocalDockerBackend):
             stats["pull_bytes"] += rsig[0]
 
     async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default",
-                      workspace_id: Optional[str] = None) -> ExecutionResult:
+                      workspace_id: Optional[str] = None, timeout: float = 600.0) -> ExecutionResult:
         key = workspace_id or session_id
         local = config.workspace_dir(key)
         if not _UUID.match(key or "") or not os.path.isdir(local):
             # Not a project workspace (e.g. a scratch session): nothing to sync.
-            return await super().execute(code, project_id, session_id=session_id, workspace_id=workspace_id)
+            return await super().execute(code, project_id, session_id=session_id, workspace_id=workspace_id,
+                                        timeout=timeout)
         stats = {"push_files": 0, "push_bytes": 0, "pull_files": 0, "pull_bytes": 0,
                  "pull_skipped_links": 0}
         lock = _LOCKS.setdefault(key, asyncio.Lock())
@@ -247,7 +248,8 @@ class IsolatedHttpBackend(LocalDockerBackend):
             except Exception as e:
                 return _conn_error(f"Sandbox file sync (push) failed: {type(e).__name__}: {e}")
             stats["push_s"] = round(time.monotonic() - t0, 3)
-            res = await super().execute(code, project_id, session_id=session_id, workspace_id=workspace_id)
+            res = await super().execute(code, project_id, session_id=session_id, workspace_id=workspace_id,
+                                        timeout=timeout)
             t1 = time.monotonic()
             last = None
             for _ in range(2):  # one retry: a pull failure after a successful run loses outputs

@@ -7,7 +7,7 @@ import re
 import json
 from typing import Optional, List, Tuple, Dict, Any
 from gads.agents.workers.coder import CodeGeneratorAgent, CoderInput
-from gads.tools.sandbox import make_sandbox, ExecutionResult
+from gads.tools.sandbox import make_sandbox, ExecutionResult, client_wait
 from gads.core.models import Artifact, Task
 from gads.core.database import engine
 from gads.core.bus import bus
@@ -946,7 +946,7 @@ del __gads_fp
         try:
             res = await asyncio.wait_for(self.sandbox.execute(
                 self._DEEP_PROBE.replace("__GADS_NAMES__", repr(list(names))),
-                project_id=project_id, session_id=session_id), timeout=30.0)
+                project_id=project_id, session_id=session_id, timeout=30.0), timeout=client_wait(30.0))
             line = next((ln for ln in (res.stdout or "").splitlines()
                          if ln.startswith("GADS_DEEP_FP:")), None)
             return json.loads(line.split(":", 1)[1]) if line else {}
@@ -991,7 +991,7 @@ del __gads_fp
             probe = await asyncio.wait_for(self.sandbox.execute(
                 "import json as _jo\nprint('GADS_MISSING_OUTPUTS:' + _jo.dumps("
                 f"[_n for _n in {candidates!r} if _n not in globals()]))",
-                project_id=project_id, session_id=session_id), timeout=30.0)
+                project_id=project_id, session_id=session_id, timeout=30.0), timeout=client_wait(30.0))
             line = next((ln for ln in (probe.stdout or "").splitlines()
                          if ln.startswith("GADS_MISSING_OUTPUTS:")), None)
             return json.loads(line.split(":", 1)[1]) if line else []
@@ -1360,10 +1360,14 @@ del __gads_fp
                 exec_result = None
                 poller = asyncio.create_task(poll_logs_loop())
                 try:
-                    _sandbox_timeout = 720.0 if "local_model" in (self.coder.model_str or "") else 360.0
+                    # The sandbox enforces the limit; the client only waits longer than the
+                    # sandbox can take. (The cloud client used to give up at 360 s while the
+                    # sandbox ran on to 600 s: an abandoned request that hung the next one.)
+                    _sandbox_timeout = 600.0 if "local_model" in (self.coder.model_str or "") else 330.0
                     exec_result = await asyncio.wait_for(
-                        self.sandbox.execute(wrapped_code, project_id=project_id, session_id=session_id),
-                        timeout=_sandbox_timeout
+                        self.sandbox.execute(wrapped_code, project_id=project_id, session_id=session_id,
+                                             timeout=_sandbox_timeout),
+                        timeout=client_wait(_sandbox_timeout)
                     )
                     exec_result.code = current_code # Attach ORIGINAL code for persistence
                     exec_result.stdout, _native_spans = _extract_native_spans(exec_result.stdout)
@@ -1740,7 +1744,8 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
         kind, var = figure.get("kind"), figure.get("data")
         try:
             probe = await asyncio.wait_for(self.sandbox.execute(
-                _figs.probe_code(var), project_id=project_id, session_id=session_id), timeout=30.0)
+                _figs.probe_code(var), project_id=project_id, session_id=session_id, timeout=30.0),
+                timeout=client_wait(30.0))
             found, value = _figs.parse_probe(probe.stdout)
             ser_err = _figs.probe_error(probe.stdout)
         except Exception as e:  # noqa: BLE001 - a probe failure must not fail the step
@@ -1803,8 +1808,9 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
         fb_code = fb_preamble + "\n" + fallback_call + "\n" + fb_postamble
         try:
             fb_result = await asyncio.wait_for(
-                self.sandbox.execute(fb_code, project_id=project_id, session_id=session_id),
-                timeout=360.0)
+                self.sandbox.execute(fb_code, project_id=project_id, session_id=session_id,
+                                     timeout=330.0),
+                timeout=client_wait(330.0))
         except Exception as e:
             print(f"    [Executor] ⚠ Native fallback '{fallback_native}' raised: {e}", flush=True)
             return None

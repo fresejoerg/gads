@@ -56,7 +56,7 @@ def stub(name):
         def __init__(self, base_url=None):
             pass
 
-        async def execute(self, code, project_id, session_id="default", workspace_id=None):
+        async def execute(self, code, project_id, session_id="default", workspace_id=None, timeout=600.0):
             CALLS.append((name, "execute", session_id))
             return ExecutionResult(stdout=name, stderr="", error=None, execution_time_ms=0, kernel_state={})
 

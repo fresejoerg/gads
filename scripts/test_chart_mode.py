@@ -192,7 +192,7 @@ class LocalSandbox:
     def __init__(self):
         self.ns, self.programs = {}, []
 
-    async def execute(self, code, project_id=None, session_id=None):
+    async def execute(self, code, project_id=None, session_id=None, workspace_id=None, timeout=600.0):
         self.programs.append(code)
         out, err = run_program(code, self.ns)
         state = {k: {"type": type(v).__name__} for k, v in self.ns.items()

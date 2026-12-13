@@ -237,7 +237,7 @@ class ModalBackend(IsolatedHttpBackend):
         await super().reset_session(session_id)
 
     async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default",
-                      workspace_id: Optional[str] = None) -> ExecutionResult:
+                      workspace_id: Optional[str] = None, timeout: float = 600.0) -> ExecutionResult:
         pid = project_of(workspace_id or session_id) or project_of(str(project_id))
         if pid is None:
             return _conn_error(f"modal backend: no project in session {session_id!r}")
@@ -246,7 +246,8 @@ class ModalBackend(IsolatedHttpBackend):
                 await ensure(pid)
             except Exception as e:  # noqa: BLE001
                 return _conn_error(f"Modal sandbox unavailable: {type(e).__name__}: {e}")
-            res = await super().execute(code, project_id, session_id=session_id, workspace_id=workspace_id)
+            res = await super().execute(code, project_id, session_id=session_id, workspace_id=workspace_id,
+                                        timeout=timeout)
             err = res.error or {}
             if err.get("ename") != "ConnectionError" or not await _drop_if_dead(pid):
                 return res

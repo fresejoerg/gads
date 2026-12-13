@@ -32,7 +32,7 @@ from gads.core import infeasibility
 from gads.knowledge.figures import simplified_node as simplified_figure_node
 from gads.agents.workers.completeness_verifier import CompletenessVerifierAgent, CompletenessVerifierInput
 from gads.core.executor import ExecutionManager
-from gads.tools.sandbox import make_sandbox, bind_project, project_backend
+from gads.tools.sandbox import make_sandbox, bind_project, project_backend, client_wait
 from gads.core import config
 from gads.core import tenancy
 from gads.core.tenancy import Caller, current_user
@@ -1249,8 +1249,9 @@ async def _drop_stale_run_files(executor, project_id: uuid.UUID, workspace_dir: 
             "del _o, _g, _fn, _gone, _keep, _n\n"
         )
         res = await asyncio.wait_for(
-            executor.sandbox.execute(code, project_id=project_id, session_id=str(project_id)),
-            timeout=60.0)
+            executor.sandbox.execute(code, project_id=project_id, session_id=str(project_id),
+                                     timeout=45.0),
+            timeout=client_wait(45.0))
         line = next((l for l in (res.stdout or "").splitlines() if l.startswith("[Stages]")), "")
         if line and not line.startswith("[Stages] removed 0"):
             print(f"  {line}", flush=True)
@@ -1328,8 +1329,9 @@ async def _bind_spec_hints_in_kernel(executor, project_id, spec_hints: Dict[str,
              + ", ".join(f"'{k}'" for k in binds) + "]))")
     try:
         await asyncio.wait_for(
-            executor.sandbox.execute(code, project_id=project_id, session_id=str(project_id)),
-            timeout=60.0)
+            executor.sandbox.execute(code, project_id=project_id, session_id=str(project_id),
+                                     timeout=45.0),
+            timeout=client_wait(45.0))
         print(f"  [Workflow] Spec hints bound in kernel: {', '.join(binds)}", flush=True)
     except Exception as e:
         print(f"  [Workflow] Warning: could not bind spec hints ({e}); natives will fall "
@@ -2988,7 +2990,11 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
 """
                     namespace_summary = "No live variables detected."
                     try:
-                        snap_res = await asyncio.wait_for(executor.sandbox.execute(snapshot_code, project_id=project_id, session_id=str(project_id)), timeout=5.0)
+                        # The sandbox bounds it (20 s); never abandon it client-side
+                        # sooner, which is what hung run 9a12daa2's kernel (5 s before).
+                        snap_res = await asyncio.wait_for(executor.sandbox.execute(
+                            snapshot_code, project_id=project_id, session_id=str(project_id),
+                            timeout=20.0), timeout=client_wait(20.0))
                         if "GADS_STATE_SNAPSHOT:" in snap_res.stdout:
                             raw_snap = snap_res.stdout.split("GADS_STATE_SNAPSHOT:")[1].strip().split("\n")[0]
                             namespace_summary = json.loads(raw_snap)
@@ -3458,8 +3464,9 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                 """).strip()
                 try:
                     _save_res = await asyncio.wait_for(
-                        executor.sandbox.execute(_save_code, project_id=project_id, session_id=str(project_id)),
-                        timeout=30.0
+                        executor.sandbox.execute(_save_code, project_id=project_id, session_id=str(project_id),
+                                                 timeout=30.0),
+                        timeout=client_wait(30.0)
                     )
                     if _save_res.error:
                         print(f"  [Workflow] ⚠️  Model save failed: {_save_res.error}", flush=True)
@@ -4803,9 +4810,10 @@ except Exception as e:
             executor.sandbox.execute(
                 code, project_id=project_id,
                 session_id=f"probe_{project_id}",
-                workspace_id=str(project_id)
+                workspace_id=str(project_id),
+                timeout=30.0,
             ),
-            timeout=30.0
+            timeout=client_wait(30.0)
         )
         for line in reversed(res.stdout.strip().split("\n")):
             if line.startswith("PROFILE_JSON:"):

@@ -136,7 +136,7 @@ class LocalSandbox:
     def __init__(self, ns):
         self.ns, self.calls, self.programs = ns, 0, []
 
-    async def execute(self, code, project_id=None, session_id=None):
+    async def execute(self, code, project_id=None, session_id=None, workspace_id=None, timeout=600.0):
         self.calls += 1
         self.programs.append(code)
         out, err = run_program(code, self.ns)

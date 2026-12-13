@@ -76,7 +76,8 @@ class SandboxBackend(Protocol):
     """
 
     async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default",
-                      workspace_id: Optional[str] = None) -> "ExecutionResult": ...
+                      workspace_id: Optional[str] = None,
+                      timeout: float = 600.0) -> "ExecutionResult": ...
 
     async def poll_logs(self, session_id: str, offset_out: int = 0,
                         offset_err: int = 0) -> Optional[Dict[str, Any]]: ...
@@ -90,6 +91,16 @@ class SandboxBackend(Protocol):
     def list_workspace_files(self, project_id: uuid.UUID, subdir_cap: int = 40) -> List[str]: ...
 
     async def close(self) -> None: ...
+
+
+def client_wait(sandbox_timeout: float) -> float:
+    """How long a caller should wait for `execute(..., timeout=sandbox_timeout)`.
+
+    The sandbox runs one request per kernel at a time: it waits up to `timeout` for a busy
+    kernel (then refuses, KernelBusy, without running) and then runs up to `timeout`. So a
+    caller must wait for both, plus transport slack, and never give up before the sandbox
+    does: an abandoned request that kept running is what hung run 9a12daa2's kernel."""
+    return 2.0 * float(sandbox_timeout) + 15.0
 
 
 class LocalDockerBackend:
@@ -171,7 +182,8 @@ class LocalDockerBackend:
         except Exception:
             pass
 
-    async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default", workspace_id: Optional[str] = None) -> ExecutionResult:
+    async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default",
+                      workspace_id: Optional[str] = None, timeout: float = 600.0) -> ExecutionResult:
         """Validates and executes code in the sandbox, isolated by project."""
         
         # 1. Local AST Validation
@@ -195,7 +207,11 @@ class LocalDockerBackend:
                     "code": code, 
                     "session_id": session_id,
                     "workspace_id": workspace_id,
-                    "timeout": 600.0 # 10 minute execution limit
+                    # Enforced by the sandbox, which also waits at most this long for a
+                    # busy kernel and then refuses (KernelBusy) without running. A probe passes
+                    # a short one instead of abandoning the request client-side: an abandoned
+                    # request kept reading the kernel's output and hung the next one (9a12daa2).
+                    "timeout": float(timeout)
                 }
             )
             response.raise_for_status()
@@ -339,12 +355,12 @@ class SandboxRouter:
         return self._impl(project_backend(key))
 
     async def execute(self, code: str, project_id: uuid.UUID, session_id: str = "default",
-                      workspace_id: Optional[str] = None) -> "ExecutionResult":
+                      workspace_id: Optional[str] = None, timeout: float = 600.0) -> "ExecutionResult":
         key = workspace_id or session_id
         if _project_key(key) is None:
             key = str(project_id)
         return await self.backend_for(key).execute(code, project_id, session_id=session_id,
-                                                   workspace_id=workspace_id)
+                                                   workspace_id=workspace_id, timeout=timeout)
 
     async def poll_logs(self, session_id: str, offset_out: int = 0,
                         offset_err: int = 0) -> Optional[Dict[str, Any]]:

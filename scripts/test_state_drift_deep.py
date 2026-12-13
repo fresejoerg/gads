@@ -33,7 +33,7 @@ class StubSandbox:
     def __init__(self):
         self.ns = {}
 
-    async def execute(self, code, project_id=None, session_id=None):
+    async def execute(self, code, project_id=None, session_id=None, workspace_id=None, timeout=600.0):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             exec(code, self.ns)

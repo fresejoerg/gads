@@ -34,6 +34,7 @@ from sqlmodel import Session, select
 
 from gads.core.database import engine
 from gads.core.models import Task
+from gads.tools.sandbox import client_wait
 
 # Agents that never produce replayable analysis code.
 _SYSTEM_AGENTS = {
@@ -116,8 +117,9 @@ async def snapshot_kernel(sandbox, project_id: uuid.UUID, session_id: Optional[s
     session_id = session_id or str(project_id)
     try:
         res = await asyncio.wait_for(
-            sandbox.execute(SNAPSHOT_CODE, project_id=project_id, session_id=session_id),
-            timeout=timeout)
+            sandbox.execute(SNAPSHOT_CODE, project_id=project_id, session_id=session_id,
+                            timeout=timeout),
+            timeout=client_wait(timeout))
         return _parse_snapshot(res.stdout)
     except Exception as e:
         print(f"  [KernelState] Snapshot failed: {e}", flush=True)
@@ -290,7 +292,8 @@ async def ensure_kernel_state(sandbox, project_id: uuid.UUID, session_id: Option
     t0 = time.time()
     try:
         res = await asyncio.wait_for(
-            sandbox.execute(code, project_id=project_id, session_id=session_id), timeout=timeout)
+            sandbox.execute(code, project_id=project_id, session_id=session_id, timeout=timeout),
+            timeout=client_wait(timeout))
     except Exception as e:
         result.update(status="cold", error=f"{type(e).__name__}: {e}",
                       seconds=round(time.time() - t0, 1))
