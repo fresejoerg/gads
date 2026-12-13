@@ -14,7 +14,7 @@ from gads.core.bus import bus
 from gads.core.runtime_oracle import RuntimeOracle
 from gads.core.handover import HandoverManager
 from gads.core.error_ledger import (
-    normalize_error_reason, record_error, record_resolution, common_pitfalls,
+    normalize_error_reason, record_error, record_resolution, common_pitfalls, remedy_for,
 )
 from gads.core.llm import (CodeGenerationError, LocalModelUnloaded, LocalModelUnavailable,
                            await_local_model, MAX_LOCAL_MODEL_RECOVERIES)
@@ -1536,6 +1536,10 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                                               f"{ename}: {evalue}", task_id, task_description, recipe_id)
 
                     attempt_msg = f"{ename}: {evalue}"
+                    # A curated remedy (error_ledger._REMEDIES) helps this run's retry too, not
+                    # only future runs' first-attempt prior (run 2c1be036, tick labels).
+                    if (_fix := remedy_for(ename, evalue)):
+                        attempt_msg += f"\n    FIX: {_fix}"
 
                     # Enrich KeyError feedback with schema hints when columns are missing
                     # from the DataFrame being operated on but exist in a known parquet file.

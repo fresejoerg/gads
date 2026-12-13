@@ -13,6 +13,9 @@ triggers: ["plot", "chart", "visualize", "visualization", "figure", "heatmap", "
 
 ## API gotchas
 - Heatmaps / confusion matrices: `px.imshow(cm, text_auto=True)` — **`px.heatmap()` does not exist**.
+- matplotlib tick labels: one call with the whole list, never in a loop —
+  `ax.set_xticks(range(len(cols))); ax.set_xticklabels(cols, rotation=45, ha='right')`.
+  A single string is read as one label per character (FixedLocator mismatch).
 - Feature-importance DataFrames from AutoGluon keep names in the **index**: plot with
   `x=fi_top['importance'], y=fi_top.index`.
 

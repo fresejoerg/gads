@@ -101,6 +101,12 @@ _REMEDIES = (
     ("could not convert string to float",
      "Encode categorical columns (OneHotEncoder / OrdinalEncoder) before fitting a numeric "
      "estimator; do not pass raw string columns."),
+    ("number of fixedlocator locations",
+     "set_xticklabels/set_yticklabels need ONE label per tick, as a list: set the ticks and "
+     "their labels in a single call, outside any loop, e.g. `ax.set_xticks(range(len(cols)))` "
+     "then `ax.set_xticklabels(cols, rotation=45, ha='right')`. A single string is read as "
+     "one label per character. For a heatmap of a DataFrame, `sns.heatmap(corr)` labels the "
+     "axes itself."),
     ("'>=' not supported between instances of",
      "You are comparing incompatible types (e.g. a float against a dict) — unwrap the value "
      "you actually mean to compare before the operator."),
