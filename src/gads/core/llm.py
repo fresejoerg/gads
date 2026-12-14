@@ -443,6 +443,30 @@ async def _get_code_completion(model: str, messages: list, stream_callback=None,
     )
 
 
+STREAM_REPAIR_PROMPT = (
+    "Your previous response was malformed. Please return ONLY a valid JSON object matching "
+    "the required schema. Ensure you do not include any conversational text or markdown formatting."
+)
+
+
+def stream_repair_messages(messages: list, full_content: str) -> list:
+    """Messages for the one repair call after a streamed answer held no usable JSON.
+
+    A non-empty answer is sent back as the assistant turn with a request to fix it. An
+    empty one (a reasoning model that spent its budget thinking, or a dropped stream) is
+    not: providers refuse an empty assistant message (Kimi: 400 "the message at position 2
+    with role 'assistant' must not be empty", run 742b3f6c), which turned a retryable
+    empty answer into a hard failure. Then the original request is simply asked again.
+    """
+    repair = list(messages)
+    if (full_content or "").strip():
+        repair.append({"role": "assistant", "content": full_content})
+        repair.append({"role": "user", "content": STREAM_REPAIR_PROMPT})
+    else:
+        print("  [LLM] Streamed answer was empty; repeating the request without an assistant turn.", flush=True)
+    return repair
+
+
 async def get_structured_completion(model: str, response_model, messages: list, stream_callback=None, **kwargs):
     """Structured completion; an LM Studio ejection surfaces as LocalModelUnloaded."""
     try:
@@ -536,9 +560,7 @@ async def _get_structured_completion(model: str, response_model, messages: list,
 
             print(f"  [LLM] No valid JSON found in {len(json_blocks)} candidate blocks. Attempting Instructor repair.", flush=True)
             
-            repair_messages = list(messages)
-            repair_messages.append({"role": "assistant", "content": full_content})
-            repair_messages.append({"role": "user", "content": "Your previous response was malformed. Please return ONLY a valid JSON object matching the required schema. Ensure you do not include any conversational text or markdown formatting."})
+            repair_messages = stream_repair_messages(messages, full_content)
 
             try:
                 _mark_path("stream_repair")

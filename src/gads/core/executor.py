@@ -36,7 +36,9 @@ def _detect_kernel_poisoning(code: str):
     in the SAME persistent kernel, so attempt 2 re-executes the save line when the "original"
     is already the patch: `_safe_fit` -> `_orig_fit` -> `_safe_fit`, forever. Observed on
     2026-08-20, local run f4ebc44e: HistGradientBoostingClassifier.fit patched to drop
-    non-numeric columns, RecursionError at 2962 frames on the retry.
+    non-numeric columns, RecursionError at 2962 frames on the retry. (GADS's own sanitizer
+    prepended such a patch to any code naming HistGradientBoosting until 2026-12-13, so
+    this guard rejected all of that code; the patch is gone.)
 
     Worse than a failed node: patching a CLASS mutates global kernel state, so every later
     caller inherits it — including the audited native invoked by the local fallback, which
@@ -355,49 +357,11 @@ def _sanitize_code(code: str, kernel_state: Optional[Dict[str, Any]] = None) -> 
         )
         print("  [Sanitizer] Stripped imblearn/SMOTE (not installed in sandbox)", flush=True)
 
-    # HistGradientBoosting auto-numeric patch: fit/predict/predict_proba silently drop
-    # non-numeric (string/object) columns from DataFrames. Prevents the common failure
-    # where model_a/model_b/prompt/response columns are left in X after a naive .drop().
-    # Column selection from fit() is remembered and reused in predict() calls.
-    if 'HistGradientBoosting' in code:
-        _num_patch = """\
-import pandas as _pd_hgb_num
-from sklearn.ensemble import HistGradientBoostingClassifier as _HGBCOrig, HistGradientBoostingRegressor as _HGBROrig
-_hgb_num_cols: dict = {}
-_orig_hgbc_fit = _HGBCOrig.fit
-_orig_hgbc_predict = _HGBCOrig.predict
-_orig_hgbc_predict_proba = _HGBCOrig.predict_proba
-_orig_hgbr_fit = _HGBROrig.fit
-_orig_hgbr_predict = _HGBROrig.predict
-def _hgb_fit_safe(self, X, y, sample_weight=None):
-    if isinstance(X, _pd_hgb_num.DataFrame):
-        _hgb_num_cols[id(self)] = X.select_dtypes(include='number').columns.tolist()
-        X = X[_hgb_num_cols[id(self)]]
-    return _orig_hgbc_fit(self, X, y, sample_weight=sample_weight)
-def _hgb_predict_safe(self, X):
-    if id(self) in _hgb_num_cols and isinstance(X, _pd_hgb_num.DataFrame):
-        X = X[_hgb_num_cols[id(self)]]
-    return _orig_hgbc_predict(self, X)
-def _hgb_predict_proba_safe(self, X):
-    if id(self) in _hgb_num_cols and isinstance(X, _pd_hgb_num.DataFrame):
-        X = X[_hgb_num_cols[id(self)]]
-    return _orig_hgbc_predict_proba(self, X)
-def _hgbr_fit_safe(self, X, y, sample_weight=None):
-    if isinstance(X, _pd_hgb_num.DataFrame):
-        _hgb_num_cols[id(self)] = X.select_dtypes(include='number').columns.tolist()
-        X = X[_hgb_num_cols[id(self)]]
-    return _orig_hgbr_fit(self, X, y, sample_weight=sample_weight)
-def _hgbr_predict_safe(self, X):
-    if id(self) in _hgb_num_cols and isinstance(X, _pd_hgb_num.DataFrame):
-        X = X[_hgb_num_cols[id(self)]]
-    return _orig_hgbr_predict(self, X)
-_HGBCOrig.fit = _hgb_fit_safe
-_HGBCOrig.predict = _hgb_predict_safe
-_HGBCOrig.predict_proba = _hgb_predict_proba_safe
-_HGBROrig.fit = _hgbr_fit_safe
-_HGBROrig.predict = _hgbr_predict_safe
-"""
-        code = _num_patch + "\n" + code
+    # (Removed 2026-12-13: an HGB "auto-numeric" fit/predict monkey-patch used to be
+    # prepended here. `_detect_kernel_poisoning` rejects exactly that pattern, so every
+    # step naming HistGradientBoosting was refused before it ran (run 742b3f6c), and the
+    # patch recursed on a retry in the same kernel. Text columns in X now raise a normal
+    # error that the retry feedback and variable probe explain.)
 
     # HistGradientBoosting has no native .feature_importances_ — patch it via split-gain sums.
     # Triggered when HGB is in code OR when feature_importances_ is accessed (the model may have
