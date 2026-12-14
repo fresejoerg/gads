@@ -3232,6 +3232,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
                                 task_obj, res.stdout, executor.authoritative_state,
                                 semantic_insights=res.semantic_insights,
                                 validation_model=task_obj.assigned_to,
+                                check_columns=not res.columns_checked,
                             )
 
                         # --- HALLUCINATION GUARD ---

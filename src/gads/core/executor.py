@@ -1049,6 +1049,19 @@ del __gads_fp
         except Exception:
             return []
 
+    async def _column_violation(self, contract, exec_result, model) -> Optional[str]:
+        """execution_hub.column_violation on this attempt's state; marks the result as
+        checked so the server's backstop does not ask the model a second time. Fail-open."""
+        try:
+            from gads.core.execution_hub import column_violation
+            err = await column_violation(contract, exec_result.stdout or "",
+                                         self.authoritative_state, model or "local_model")
+            exec_result.columns_checked = True
+            return err
+        except Exception as e:
+            print(f"    [Executor] Column check skipped ({e})", flush=True)
+            return None
+
     async def _missing_metrics(self, names, project_id, session_id) -> list:
         """Required metrics not bound as numeric scalars after a successful execution.
 
@@ -1581,6 +1594,18 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                         exec_result.error = {"ename": "FigureDataError", "evalue": _fig_err}
                         self._capture_attempt("figure_data", coder_res.content.code, current_code,
                                               _fig_err, task_id, task_description, recipe_id)
+                    # COLUMN GATE: a dataframe contract's required_columns, checked here so a
+                    # violation is retry feedback. On the server, after run_task, its only
+                    # recovery was escalation: on local routing one violation failed the step
+                    # on attempt 1 and cost a plan attempt (run 70077397).
+                    elif (contract or {}).get("output_type") == "dataframe" and \
+                            (contract or {}).get("required_columns") and (
+                            _col_err := await self._column_violation(
+                                contract, exec_result, coder_res.model_used)):
+                        print(f"    [Executor] 🚫 Columns: {_col_err}", flush=True)
+                        exec_result.error = {"ename": "ColumnContractError", "evalue": _col_err}
+                        self._capture_attempt("column_contract", coder_res.content.code, current_code,
+                                              _col_err, task_id, task_description, recipe_id)
                     # METRICS GATE: a step whose contract names required_metrics has not done
                     # its job until each is a numeric top-level scalar (see _missing_metrics).
                     elif (contract or {}).get("required_metrics") and (
@@ -1627,7 +1652,7 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     evalue = exec_result.error.get("evalue", "Unknown error")
                     print(f"    [Executor] ❌ Failure: {ename} - {evalue}", flush=True)
                     if ename not in ("StateDriftError", "MissingOutputsError", "FigureDataError",
-                                     "MissingMetricsError"):  # captured above
+                                     "MissingMetricsError", "ColumnContractError"):  # captured above
                         self._capture_attempt("exec_error", coder_res.content.code, current_code,
                                               f"{ename}: {evalue}", task_id, task_description, recipe_id)
 

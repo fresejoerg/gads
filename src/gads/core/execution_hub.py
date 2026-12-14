@@ -51,14 +51,18 @@ async def _semantic_validate_columns(
         },
     ]
     try:
+        # A reasoning model spends tokens thinking before it answers: with 512 the answer
+        # never came (run 70077397, bonsai-27b with a 1024-token reasoning budget, failed
+        # every call) and the strict string fallback below decided instead.
+        _local = model == "local_model"
         result = await asyncio.wait_for(
             get_structured_completion(
                 model=model,
                 response_model=_ColumnVerdict,
                 messages=messages,
-                max_tokens=512,
+                max_tokens=2048,
             ),
-            timeout=35.0,
+            timeout=180.0 if _local else 35.0,
         )
         if not result.all_satisfied and result.violations:
             return f"Contract Violation: required column concepts not found: {'; '.join(result.violations)}"
@@ -71,6 +75,39 @@ async def _semantic_validate_columns(
             if not any(col_l in c.lower() or c.lower() in col_l for c in actual_cols):
                 return f"Contract Violation: Column '{col}' not found (string fallback)."
         return None
+
+
+async def column_violation(contract: Optional[Dict[str, Any]], stdout: str,
+                           kernel_state: Optional[Dict[str, Any]],
+                           validation_model: str = "local_model") -> Optional[str]:
+    """The `required_columns` check of a dataframe contract: an error string, or None.
+
+    Called by the executor inside its retry loop (so a violation is fed back to the model),
+    and by validate_contract as the backstop. A required name that is a bound kernel variable
+    and no DataFrame's column is a Planner slip (it listed `X_train` as a column, run
+    70077397), not a column the step failed to make, so it is skipped."""
+    contract = contract or {}
+    if contract.get("output_type") != "dataframe":
+        return None
+    cols = [str(c) for c in (contract.get("required_columns") or [])]
+    if not cols:
+        return None
+    actual_cols: List[str] = []
+    for var_info in (kernel_state or {}).values():
+        if isinstance(var_info, dict) and var_info.get("type") == "DataFrame":
+            actual_cols.extend(str(c) for c in (var_info.get("columns") or []))
+    actual_cols = list(dict.fromkeys(actual_cols))
+    variables = set((kernel_state or {}).keys())
+    cols = [c for c in cols if c in actual_cols or c not in variables]
+    if not cols:
+        return None
+    if actual_cols:
+        return await _semantic_validate_columns(cols, actual_cols, validation_model)
+    # No DataFrame in the kernel yet: fall back to a stdout substring match
+    for col in cols:
+        if col.lower() not in (stdout or "").lower():
+            return f"Contract Violation: Column '{col}' not found in output."
+    return None
 
 
 class ExecutionHub:
@@ -99,6 +136,7 @@ class ExecutionHub:
         kernel_state: Optional[Dict[str, Any]] = None,
         semantic_insights: Optional[List[Dict[str, Any]]] = None,
         validation_model: str = "local_model",
+        check_columns: bool = True,
     ) -> Optional[str]:
         """
         Validates the sandbox output against the task's postcondition contract.
@@ -115,27 +153,12 @@ class ExecutionHub:
         ctype = contract.get("output_type")
 
         try:
-            # 1. Column validation — semantic LLM classification
-            if ctype == "dataframe":
-                cols = contract.get("required_columns", [])
-                if cols:
-                    # Collect all actual DataFrame columns from the live kernel
-                    actual_cols: List[str] = []
-                    if kernel_state:
-                        for var_info in kernel_state.values():
-                            if var_info.get("type") == "DataFrame":
-                                actual_cols.extend(var_info.get("columns", []))
-                    actual_cols = list(dict.fromkeys(actual_cols))  # deduplicate, preserve order
-
-                    if actual_cols:
-                        violation = await _semantic_validate_columns(cols, actual_cols, validation_model)
-                        if violation:
-                            return violation
-                    else:
-                        # No DataFrame in kernel yet — fall back to stdout substring match
-                        for col in cols:
-                            if str(col).lower() not in stdout.lower():
-                                return f"Contract Violation: Column '{col}' not found in output."
+            # 1. Column validation — semantic LLM classification. Skipped when the executor
+            # already checked it inside its retry loop (ExecutionResult.columns_checked).
+            if check_columns:
+                violation = await column_violation(contract, stdout, kernel_state, validation_model)
+                if violation:
+                    return violation
 
             # 2. Semantic Insight Validation — soft fail (unchanged)
             required_insights = contract.get("required_insights", [])

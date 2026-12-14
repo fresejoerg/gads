@@ -24,6 +24,7 @@ class ExecutionResult(BaseModel):
     sync_stats: Dict[str, Any] = {}  # workspace sync of this call (isolated backends only)
     infeasible: Optional[Dict[str, Any]] = None  # set by the executor (approach_docs/045)
     figure: Optional[Dict[str, Any]] = None      # simplified chart data, set by the executor (046)
+    columns_checked: bool = False  # required_columns verified inside the executor's retry loop
 
 class CodeValidator:
     """Proactively scans code for security and syntax issues."""
