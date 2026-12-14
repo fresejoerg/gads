@@ -894,6 +894,10 @@ def _truncate_error_msg(msg, limit=1200):
             + msg[-tail:])
 
 
+class _SkipProbe(Exception):
+    """Internal: the structural probe does not run after a failed execution."""
+
+
 class ExecutionManager:
     """Manages the Code-Execution-Feedback loop."""
 
@@ -1512,12 +1516,22 @@ for _name, _obj in {**globals(), **locals()}.items():
         except: pass
 print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
 """
+                    # Only after a successful execution, and as short as the other probes. It
+                    # used to run after every attempt with the default 600 s: after a timeout
+                    # whose interrupt did not stop the code, it queued behind it and doubled
+                    # the step's wait to 20 min (run 5657cd05, KernelExplainer).
                     try:
-                        floor_res = await self.sandbox.execute(structural_probe_code, project_id=project_id, session_id=session_id)
+                        if exec_result.error is not None:
+                            raise _SkipProbe()
+                        floor_res = await asyncio.wait_for(self.sandbox.execute(
+                            structural_probe_code, project_id=project_id, session_id=session_id,
+                            timeout=30.0), timeout=client_wait(30.0))
                         if "GADS_FLOOR_JSON:" in floor_res.stdout:
                             raw_floor = floor_res.stdout.split("GADS_FLOOR_JSON:")[1].strip().split("\n")[0]
                             floor_data = json.loads(raw_floor)
                             exec_result.semantic_insights.extend(floor_data)
+                    except _SkipProbe:
+                        pass
                     except Exception as e:
                         print(f"    [Executor] Warning: Structural probe failed: {e}")
 

@@ -32,6 +32,12 @@ def main():
     check("the gate's error is not captured twice",
           '"MissingMetricsError", "ColumnContractError"):  # captured above' in src)
 
+    # --- Structural probe (run 5657cd05): only after success, short timeout ----------------
+    check("structural probe is skipped after a failed execution",
+          "if exec_result.error is not None:\n                            raise _SkipProbe()" in src)
+    check("structural probe has a 30 s limit",
+          "structural_probe_code, project_id=project_id, session_id=session_id,\n                            timeout=30.0)" in src)
+
     # --- NaN never reaches a JSON column (run 321c2a02 halted on auc=nan at commit) ---------
     import json as _json
     import math as _math
