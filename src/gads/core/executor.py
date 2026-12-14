@@ -1079,7 +1079,8 @@ del __gads_fp
                 "import json as _jm\n"
                 "def _gads_num(_v):\n"
                 "    try:\n"
-                "        float(_v); return True\n"
+                "        _f = float(_v)\n"
+                "        return _f == _f and abs(_f) != float('inf')\n"
                 "    except Exception:\n"
                 "        return False\n"
                 f"print('GADS_MISSING_METRICS:' + _jm.dumps([_n for _n in {names!r} "
@@ -1613,10 +1614,11 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                                 contract["required_metrics"], project_id, session_id)):
                         _msg = ("This step finished without binding its required metrics: "
                                 + ", ".join(f"`{n}`" for n in _miss_m)
-                                + ". Bind each one as a top-level numeric scalar (an int or float, "
-                                  "not a Series, dict or string) before the step ends, e.g. "
-                                  f"`{_miss_m[0]} = <the number>`; GADS reads them by exactly "
-                                  "these names.")
+                                + ". Bind each one as a top-level, finite numeric scalar (an int or "
+                                  "float, not NaN, a Series, dict or string) before the step ends, "
+                                  f"e.g. `{_miss_m[0]} = <the number>`; GADS reads them by exactly "
+                                  "these names. A NaN means it was computed on data where it is "
+                                  "undefined (e.g. an AUC on a single-class sample): fix the input.")
                         print(f"    [Executor] 🚫 Missing metrics: {_miss_m}", flush=True)
                         exec_result.error = {"ename": "MissingMetricsError", "evalue": _msg}
                         self._capture_attempt("missing_metrics", coder_res.content.code, current_code,

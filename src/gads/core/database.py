@@ -1,5 +1,8 @@
 import os
 import time
+import json
+import math
+
 from sqlmodel import SQLModel, create_engine, Session
 from sqlalchemy.exc import OperationalError
 from dotenv import load_dotenv
@@ -12,7 +15,25 @@ if not DATABASE_URL:
     raise ValueError("GADS_DATABASE_URL not set in environment")
 
 # Create the engine
-engine = create_engine(DATABASE_URL, echo=False)
+def _json_safe(obj):
+    """Non-finite floats become None, recursively. Postgres json/jsonb reject the NaN and
+    Infinity tokens Python's json.dumps writes by default, and one of them in a task's
+    result_json halted a whole run at commit time (run 321c2a02: metrics_captured auc=nan)."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+def json_serializer(obj) -> str:
+    """The engine's serializer for every JSON column: as json.dumps, minus NaN/Infinity."""
+    return json.dumps(_json_safe(obj))
+
+
+engine = create_engine(DATABASE_URL, echo=False, json_serializer=json_serializer)
 
 def init_db():
     """Create database tables with retry logic."""

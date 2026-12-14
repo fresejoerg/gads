@@ -1201,7 +1201,8 @@ for _m_name in {json.dumps(required_metrics)}:
     if _m_val is not None:
         try:
             _as_float = float(_m_val)
-            _metrics_found[_m_name] = _as_float
+            if _as_float == _as_float and abs(_as_float) != float("inf"):
+                _metrics_found[_m_name] = _as_float  # NaN/inf is no metric: left missing
         except (TypeError, ValueError):
             pass  # Not a numeric scalar — do not record; task will be retried
 print("GADS_METRICS_JSON:" + _json_m.dumps(_metrics_found))

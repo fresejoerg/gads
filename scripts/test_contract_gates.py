@@ -32,6 +32,28 @@ def main():
     check("the gate's error is not captured twice",
           '"MissingMetricsError", "ColumnContractError"):  # captured above' in src)
 
+    # --- NaN never reaches a JSON column (run 321c2a02 halted on auc=nan at commit) ---------
+    import json as _json
+    import math as _math
+    from gads.core.database import json_serializer, engine
+    out = json_serializer({"m": {"auc": float("nan"), "x": [1.5, float("inf"), -float("inf")]}, "s": "NaN"})
+    check("serializer writes NaN/inf as null", _json.loads(out) == {"m": {"auc": None, "x": [1.5, None, None]}, "s": "NaN"}, out)
+    check("the engine uses it", engine.dialect._json_serializer is json_serializer)
+    srv = open("src/gads/core/server.py").read()
+    check("server metrics probe drops non-finite values",
+          '_as_float == _as_float and abs(_as_float) != float("inf")' in srv)
+    try:
+        from sqlalchemy import text
+        with engine.begin() as c:
+            c.execute(text("CREATE TEMP TABLE _gads_nan_probe (j json)"))
+            from sqlalchemy import table, column, JSON, insert, select
+            t = table("_gads_nan_probe", column("j", JSON))
+            c.execute(insert(t).values(j={"auc": float("nan")}))
+            back = c.execute(select(t.c.j)).scalar()
+        check("Postgres accepts a NaN-bearing JSON value through the engine", back == {"auc": None}, back)
+    except Exception as e:
+        check("Postgres accepts a NaN-bearing JSON value through the engine", False, f"{type(e).__name__}: {e}")
+
     # --- Column gate (run 70077397): same move for required_columns ---------------------
     from gads.core import execution_hub as eh
     check("run_task has the column gate",
@@ -79,13 +101,15 @@ def main():
         r = await em.sandbox.execute(
             "import numpy as np, pandas as pd\n"
             "n_samples = 15000\nauc = np.float64(0.91)\nflag = True\n"
-            "acc_text = 'high'\nseries = pd.Series([1, 2])\nnone_val = None\n",
+            "acc_text = 'high'\nseries = pd.Series([1, 2])\nnone_val = None\n"
+            "nan_auc = float('nan')\ninf_val = np.inf\n",
             project_id=sid, session_id=sid, timeout=60)
         check("setup executed", not r.error, str(r.error))
-        names = ["n_samples", "auc", "flag", "acc_text", "series", "none_val", "never_bound", "bad name"]
+        names = ["n_samples", "auc", "flag", "acc_text", "series", "none_val", "nan_auc", "inf_val",
+                 "never_bound", "bad name"]
         got = await em._missing_metrics(names, sid, sid)
-        check("numeric scalars pass, the rest are missing",
-              got == ["acc_text", "series", "none_val", "never_bound"], got)
+        check("finite numeric scalars pass; NaN, inf and the rest are missing (run 321c2a02)",
+              got == ["acc_text", "series", "none_val", "nan_auc", "inf_val", "never_bound"], got)
         check("nothing missing -> []", await em._missing_metrics(["n_samples", "auc"], sid, sid) == [])
         check("empty contract -> []", await em._missing_metrics([], sid, sid) == [])
         try:
