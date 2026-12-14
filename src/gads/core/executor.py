@@ -1049,6 +1049,35 @@ del __gads_fp
         except Exception:
             return []
 
+    async def _missing_metrics(self, names, project_id, session_id) -> list:
+        """Required metrics not bound as numeric scalars after a successful execution.
+
+        The same test as the server's post-task metrics guarantee (a global that float()
+        accepts), run here so that a miss goes through the retry feedback. Before this, the
+        server's check was the only one: it sits after run_task, so on local routing (no
+        escalation) one unbound scalar failed the task on its first attempt and cost a whole
+        plan attempt (run 89d3e035: `n_samples`, twice). Fail-open: a probe error reports
+        nothing and the server-side check stays as the backstop."""
+        names = [n for n in (names or []) if isinstance(n, str) and n.isidentifier()]
+        if not names:
+            return []
+        try:
+            probe = await asyncio.wait_for(self.sandbox.execute(
+                "import json as _jm\n"
+                "def _gads_num(_v):\n"
+                "    try:\n"
+                "        float(_v); return True\n"
+                "    except Exception:\n"
+                "        return False\n"
+                f"print('GADS_MISSING_METRICS:' + _jm.dumps([_n for _n in {names!r} "
+                "if globals().get(_n) is None or not _gads_num(globals().get(_n))]))",
+                project_id=project_id, session_id=session_id, timeout=30.0), timeout=client_wait(30.0))
+            line = next((ln for ln in (probe.stdout or "").splitlines()
+                         if ln.startswith("GADS_MISSING_METRICS:")), None)
+            return json.loads(line.split(":", 1)[1]) if line else []
+        except Exception:
+            return []
+
     def check_state_drift(self, own_produces) -> list:
         """Report upstream outputs this node changed without declaring them.
 
@@ -1552,6 +1581,21 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                         exec_result.error = {"ename": "FigureDataError", "evalue": _fig_err}
                         self._capture_attempt("figure_data", coder_res.content.code, current_code,
                                               _fig_err, task_id, task_description, recipe_id)
+                    # METRICS GATE: a step whose contract names required_metrics has not done
+                    # its job until each is a numeric top-level scalar (see _missing_metrics).
+                    elif (contract or {}).get("required_metrics") and (
+                            _miss_m := await self._missing_metrics(
+                                contract["required_metrics"], project_id, session_id)):
+                        _msg = ("This step finished without binding its required metrics: "
+                                + ", ".join(f"`{n}`" for n in _miss_m)
+                                + ". Bind each one as a top-level numeric scalar (an int or float, "
+                                  "not a Series, dict or string) before the step ends, e.g. "
+                                  f"`{_miss_m[0]} = <the number>`; GADS reads them by exactly "
+                                  "these names.")
+                        print(f"    [Executor] 🚫 Missing metrics: {_miss_m}", flush=True)
+                        exec_result.error = {"ename": "MissingMetricsError", "evalue": _msg}
+                        self._capture_attempt("missing_metrics", coder_res.content.code, current_code,
+                                              _msg, task_id, task_description, recipe_id)
                     else:
                         # Step succeeded after ≥1 failure → record that its prior errors were
                         # recoverable (distinguishes recurring-but-fixable from hard dead ends).
@@ -1582,7 +1626,8 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                     ename = exec_result.error.get("ename", "Error")
                     evalue = exec_result.error.get("evalue", "Unknown error")
                     print(f"    [Executor] ❌ Failure: {ename} - {evalue}", flush=True)
-                    if ename not in ("StateDriftError", "MissingOutputsError", "FigureDataError"):  # captured above
+                    if ename not in ("StateDriftError", "MissingOutputsError", "FigureDataError",
+                                     "MissingMetricsError"):  # captured above
                         self._capture_attempt("exec_error", coder_res.content.code, current_code,
                                               f"{ename}: {evalue}", task_id, task_description, recipe_id)
 

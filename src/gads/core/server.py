@@ -2759,8 +2759,24 @@ async def run_agent_workflow(project_id: uuid.UUID, objective: str, instruction_
                             session.commit()
                             plan_critique_model = next_model
                             continue
-                        else:
+                        # Every model was tried: the audit is advisory, so the plan runs
+                        # unaudited instead of halting the run (run 28e0dfdc: local_model spent
+                        # its whole token budget reasoning, and with no model to escalate to the
+                        # run died before executing). An infrastructure halt still halts.
+                        from gads.core.llm import LocalModelUnavailable
+                        if isinstance(e, (LocalModelUnavailable, asyncio.CancelledError)):
                             raise e
+                        print(f"  [PlanCritique] ⚠️ No model could audit the plan. "
+                              f"Executing it unaudited.", flush=True)
+                        pc_task.status = "failed"
+                        pc_task.error = f"Plan audit did not run (fail-open, plan executed unaudited): {str(e)[:1500]}"
+                        pc_task.result_json = {"audit_skipped": True, "model_used": plan_critique_model}
+                        session.add(pc_task)
+                        session.commit()
+                        plan_critique = PlanCritiqueOutput(
+                            is_approved=True,
+                            feedback="Plan audit did not run (every model failed); plan executed unaudited.")
+                        break
 
             if not plan_critique.is_approved:
                 print(f"  [Workflow] ❌ Plan attempt {workflow_attempt} rejected by Auditor. Feedback: {plan_critique.feedback[:100]}...", flush=True)
@@ -4013,7 +4029,7 @@ print("GADS_STATE_SNAPSHOT:" + json.dumps(_summary))
             # noise, not a failure of the delegated work (first hit: run 7d07a611).
             # Judgment/prose stages, not execution: their failure is not an execution failure
             # (critique_policy 2). A failed Synthesizer is recorded as synthesis_failed below.
-            _advisory_agents = ("CompletenessVerifier", "Synthesizer")
+            _advisory_agents = ("CompletenessVerifier", "Synthesizer", "PlanCritique")
             failed_count = len([
                 t for t in session.exec(
                     select(Task).where(Task.project_id == project_id, _wf_scope, Task.status == "failed")
