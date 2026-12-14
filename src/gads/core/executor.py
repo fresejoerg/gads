@@ -288,7 +288,9 @@ def _autogluon_proba_targets(code: str, kernel_state: Optional[Dict[str, Any]]):
 def _sanitize_code(code: str, kernel_state: Optional[Dict[str, Any]] = None) -> str:
     """Rewrite broken library imports to sandbox-compatible equivalents.
 
-    lightgbm and xgboost fail at import time (missing libgomp.so.1).
+    (lightgbm and xgboost used to fail at import time for a missing libgomp.so.1 and were
+    renamed to sklearn's HistGradientBoosting; the sandbox now installs libgomp1 and both,
+    so that rename is gone.)
     pickle is blocked by sandbox security policy.
     Replacements happen regardless of what the LLM generated.
 
@@ -302,23 +304,11 @@ def _sanitize_code(code: str, kernel_state: Optional[Dict[str, Any]] = None) -> 
     # at the same parse error before its logic was ever executed).
     code = re.sub(r'^\s*```[a-zA-Z]*\s*$', '', code, flags=re.MULTILINE)
 
-    # lightgbm → sklearn HistGradientBoosting
-    code = re.sub(r'from lightgbm import LGBMClassifier', 'from sklearn.ensemble import HistGradientBoostingClassifier', code)
-    code = re.sub(r'from lightgbm import LGBMRegressor', 'from sklearn.ensemble import HistGradientBoostingRegressor', code)
-    code = re.sub(r'import lightgbm(?:\s+as\s+\w+)?', 'from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor', code)
-    code = re.sub(r'lgb\.LGBMClassifier\b', 'HistGradientBoostingClassifier', code)
-    code = re.sub(r'lgb\.LGBMRegressor\b', 'HistGradientBoostingRegressor', code)
-    code = re.sub(r'\bLGBMClassifier\b', 'HistGradientBoostingClassifier', code)
-    code = re.sub(r'\bLGBMRegressor\b', 'HistGradientBoostingRegressor', code)
-
-    # xgboost → sklearn HistGradientBoosting
-    code = re.sub(r'from xgboost import XGBClassifier', 'from sklearn.ensemble import HistGradientBoostingClassifier', code)
-    code = re.sub(r'from xgboost import XGBRegressor', 'from sklearn.ensemble import HistGradientBoostingRegressor', code)
-    code = re.sub(r'import xgboost(?:\s+as\s+\w+)?', 'from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor', code)
-    code = re.sub(r'xgb\.XGBClassifier\b', 'HistGradientBoostingClassifier', code)
-    code = re.sub(r'xgb\.XGBRegressor\b', 'HistGradientBoostingRegressor', code)
-    code = re.sub(r'\bXGBClassifier\b', 'HistGradientBoostingClassifier', code)
-    code = re.sub(r'\bXGBRegressor\b', 'HistGradientBoostingRegressor', code)
+    # (Removed 2026-12-13: lightgbm/xgboost used to be rewritten to sklearn's
+    # HistGradientBoosting here, from when the sandbox lacked them. Both are installed
+    # (MyLocalStack sandbox requirements.lock), and the rename kept their own arguments
+    # (subsample, num_leaves), so correct code failed with a TypeError about a class the
+    # model never wrote: 5/5 December attempts, run 67aaf4aa.)
 
     # HistGradientBoosting uses max_iter, not n_estimators
     code = re.sub(

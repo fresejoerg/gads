@@ -8,6 +8,9 @@ Two failures of run 742b3f6c (2026-12-13), neither the model's fault:
   2. When a streamed structured answer came back empty, the repair call sent it back as
      an empty assistant message, which Kimi refuses with a 400.
 
+  3. (run 67aaf4aa) XGBoost/LightGBM code was renamed to HistGradientBoosting with the
+     original arguments kept (subsample, num_leaves): a TypeError on correct code.
+
     PYTHONPATH=src uv run python scripts/test_sanitizer_guard.py
 """
 import contextlib
@@ -46,12 +49,12 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 reg = HistGradientBoostingRegressor().fit(X_train, y_train)
 pred = reg.predict(X_test)
 """,
-    "xgboost rewritten to hgb": """
+    "xgboost": """
 import xgboost as xgb
 model = xgb.XGBClassifier(n_estimators=300)
 model.fit(X_train, y_train)
 """,
-    "lightgbm rewritten to hgb": """
+    "lightgbm": """
 from lightgbm import LGBMClassifier
 model = LGBMClassifier(n_estimators=100)
 model.fit(X_train, y_train)
@@ -67,6 +70,12 @@ for name, code in CASES.items():
     verdict = _detect_kernel_poisoning(out)
     check(f"sanitized '{name}' passes the poisoning guard", verdict is None, verdict or "")
     check(f"sanitized '{name}' patches no estimator method", "_HGBCOrig" not in out)
+
+# XGBoost / LightGBM code reaches the kernel as written (both are installed; the old
+# rename to HistGradientBoosting kept their own arguments and broke correct code).
+for name, cls in (("xgboost", "XGBClassifier"), ("lightgbm", "LGBMClassifier")):
+    out = sanitize(CASES[name])
+    check(f"{name} code is not renamed", cls in out and "HistGradientBoosting" not in out, out)
 
 # The guard itself still rejects a model's own monkey-patch.
 patched = """
