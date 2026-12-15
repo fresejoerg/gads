@@ -1671,6 +1671,17 @@ print("GADS_FLOOR_JSON:" + _json.dumps(_floor))
                                      "MissingMetricsError", "ColumnContractError"):  # captured above
                         self._capture_attempt("exec_error", coder_res.content.code, current_code,
                                               f"{ename}: {evalue}", task_id, task_description, recipe_id)
+                    if ename == "KernelRestarted":
+                        # The sandbox restarted a kernel whose code ignored the timeout's
+                        # interrupt: every variable of the earlier steps is gone, so no retry of
+                        # this step can work. Stop here; a replan rebuilds the state (drafted
+                        # plans reset the kernel; recipe plans re-run nodes whose outputs are
+                        # no longer live).
+                        print("    [Executor] 🛑 Kernel restarted after a timeout it ignored; "
+                              "earlier steps' variables are lost. Not retrying this step.",
+                              flush=True)
+                        self.authoritative_state = {}
+                        break
 
                     # The message is shortened first so that the failing line and the fix
                     # below survive the 1200-char cap on the whole entry (_truncate_error_msg

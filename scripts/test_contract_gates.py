@@ -118,10 +118,26 @@ def main():
               got == ["acc_text", "series", "none_val", "nan_auc", "inf_val", "never_bound"], got)
         check("nothing missing -> []", await em._missing_metrics(["n_samples", "auc"], sid, sid) == [])
         check("empty contract -> []", await em._missing_metrics([], sid, sid) == [])
-        try:
-            await em.sandbox.reset_session(sid)
-        except Exception:
-            pass
+        # A kernel whose code ignores the timeout's interrupt is restarted, not left wedged
+        # (run 5657cd05: every later request queued behind it, 20 min per retry).
+        wid = f"wedge_{uuid.uuid4().hex[:8]}"
+        await em.sandbox.execute("x_before = 1", project_id=wid, session_id=wid, timeout=20)
+        r1 = await em.sandbox.execute(
+            "import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\ntime.sleep(60)\n",
+            project_id=wid, session_id=wid, timeout=4)
+        check("a stuck kernel comes back as KernelRestarted",
+              (r1.error or {}).get("ename") == "KernelRestarted", r1.error)
+        r2 = await em.sandbox.execute("print('x_before' in globals())", project_id=wid,
+                                      session_id=wid, timeout=20)
+        check("the next request runs at once on a fresh kernel",
+              not r2.error and r2.stdout.strip() == "False", (r2.error, r2.stdout))
+        check("the executor stops retrying on KernelRestarted",
+              'if ename == "KernelRestarted":' in src)
+        for _s in (sid, wid):
+            try:
+                await em.sandbox.reset_session(_s)
+            except Exception:
+                pass
 
     asyncio.run(live())
 
