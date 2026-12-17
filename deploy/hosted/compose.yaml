@@ -123,7 +123,10 @@ services:
     image: gads-hosted-app:${GADS_COMMIT:-latest}
     restart: unless-stopped
     command: ["streamlit", "run", "src/gads/ui/streamlit_app.py",
-              "--server.port", "8003", "--server.address", "0.0.0.0", "--server.headless", "true"]
+              "--server.port", "8003", "--server.address", "0.0.0.0", "--server.headless", "true",
+              # Cloudflare (free plan) refuses request bodies over 100 MB; without this the widget
+              # accepts up to 200 MB and a larger file spins forever instead of being refused.
+              "--server.maxUploadSize", "100"]
     environment:
       <<: *app-env
       GADS_BACKEND_URL: http://backend:8001                       # server-side calls
